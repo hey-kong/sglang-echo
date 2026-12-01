@@ -168,6 +168,19 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def available_size(self):
         return (len(self.free_pages) + self.num_staged_pages) * self.page_size
 
+    def reserve_tail(self, tokens: int) -> int:
+        """Partition off the highest pages before admission, including across clear()."""
+        if self.available_size() != self.num_pages * self.page_size:
+            raise RuntimeError("Cache partitioning requires an unused allocator")
+        if tokens <= 0 or tokens % self.page_size or tokens >= self.available_size():
+            raise ValueError(
+                "Shared cache must leave physical pages for prefill and decode writes"
+            )
+        self.num_pages -= tokens // self.page_size
+        self.size = self.num_pages * self.page_size
+        self.clear()
+        return self.size + self.page_size
+
     def get_all_free_pages(self):
         return torch.cat((self.free_pages, *self.staged_pages))
 

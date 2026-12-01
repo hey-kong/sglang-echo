@@ -1,0 +1,46 @@
+# 在 HiSparse Decode 上运行 ECHO baseline
+
+该实验面向 `deepseek-ai/DeepSeek-V4-Flash-0731` 和 `zai-org/GLM-5.2` 系列权重，使用 Linux、NVIDIA CUDA、FP8 Indexer K 和单步自回归解码。自定义核使用 SM89 及以上的 FP8 MMA 指令。具体模型的 Attention 和 MoE 后端也需要支持所用 GPU。运行时须加载本仓库的 Python 源码，并使用与此 SGLang 版本匹配的依赖和 CUDA JIT 编译环境。
+
+实现对应论文 §4.1–4.2 的逐层缓存、§5.1 的 Decode 阈值预测，以及 §5.3 图 10 的融合流水线。论文 §5.2 的 Prefill 跨查询预取不在本实验范围。论文的吞吐结果来自作者的模型、硬件和工作负载，两个新模型需各自测量。[ECHO，OSDI 2026](https://www.usenix.org/conference/osdi26/presentation/liu-guangda)
+
+## 部署和对照
+
+沿用已有的 HiSparse PD 部署、权重、TP、KV 精度和 RDMA 配置，在 **Decode** 实例设置以下参数。Prefill 和 Decode 需对 KV 格式使用相同的模型配置。DeepSeek-V4 使用原生 C4 Attention 路径。GLM-5.2 的 FP8 KV 可使用两端匹配的 `flashmla_kv`。关闭 MTP，使用 PP=1、DCP=1 和默认的非池化 FP8 Indexer。部署步骤见 [HiSparse 指南](../../docs/docs/advanced_features/hisparse_guide.mdx)。
+
+以下是一组可加到 Decode 启动命令的参数。
+
+```bash
+--disaggregation-mode decode \
+--disable-radix-cache \
+--enable-hisparse \
+--max-running-requests 8 \
+--hisparse-config '{"host_to_device_ratio":2,"echo_pool_size":32768,"echo_alpha":0.5,"echo_prefetch_fraction":0.01}'
+```
+
+| 实验组 | Decode 配置 |
+| --- | --- |
+| 原生 HiSparse | 移除全部 `echo_*`，按原有工作集设置 `device_buffer_size`。记录 GLM 原生 IndexShare 预取是否启用 |
+| ECHO 共享池，仅按需召回 | 保留 `echo_pool_size`，将 `echo_prefetch_fraction` 设为 0 |
+| ECHO 共享池和融合预取 | 使用同一池大小，设置非零 `echo_prefetch_fraction` |
+
+`echo_pool_size` 是每层共享的物理 token 槽数。C4 以**压缩后的 token** 计数。取值须按设备页对齐，并覆盖每个 worker 的最大同时解码请求数乘模型的 `index_topk`。设备池还要有空间容纳每个已接纳请求的一页新 KV 写入区，以及该部署的预填充工作区。做等显存比较时，将这些页、逐层元数据、跨层复用的预取暂存区和原生 HiSparse 的工作集一并计入。暂存区约为并发上限 × 单请求最大预取槽数 × 单条 KV 字节数，C4 还需按物理页对齐。论文图 7 使用 α=0.5，§5.3 给出预算与上下文长度成正比的关系。比例 0.01 是本移植的实验默认值。
+
+## 实现与测量
+
+- 每层有独立的空闲位图、优先级和 Host ↔ GPU 双向映射。Host 统一分配，槽索引工作区在串行执行的层间复用。精确 Top-k 先保护全 batch 的命中槽，并对重复缺失的 Host ID 只计一次。Triton 用优先级直方图确定淘汰分界，以并行扫描和原子计数写出所需数量的槽。空槽优先，其余按最近访问逐步降低优先级，超过 253 次未访问后并列为最低档。请求结束时逐层释放其驻留槽。
+- 每个执行 Indexer 的层按请求保存第 k 大分数的 EMA。首次拿到完整的 k 个有效分数后初始化。分数严格大于预测值的缺失项可进入临时 GPU 缓冲，每行实际预取量最多为 `floor(有效索引长度 × echo_prefetch_fraction)`。精确 Top-k 完成后，从暂存区或 Host 补齐必要 KV，丢弃未入选的预测。阈值偏低会增加传输，错误候选不会挤出共享池中原有的 KV。
+- 融合 CUDA kernel 里，SM90 及以上的加载 warp 以一维 TMA 和事务屏障装入两级 K 缓冲，SM89 使用 `cp.async`。计算 warp 用 FP8 Tensor Core MMA 打分，预取 warp 消费四级分数缓冲，通过映射的 pinned host memory 取回候选 KV。关闭预取时只启动加载和计算两个 warp，保留相同的打分公式。自定义 Indexer 与论文版 DeepGEMM 的调度和浮点归约顺序有差异，与原生模型比精度时需核对接近并列的 Top-k 分数。
+- GLM 的 IndexShare 层复用模型传来的精确索引，在本层的 KV 池中完成召回。DeepSeek-V4 仅对 C4 KV 工作集执行上述流程，沿用 HiSparse 的独立 Indexer K、SWA 和 C128 路径。
+
+## 验证
+
+在仓库根目录运行。CPU 检查用 Triton 解释器执行元数据核。GPU 测试用真实的映射 Host 内存、随机重排的索引页和多请求执行融合打分，检查预算与无预取打分一致性，并在 CUDA Graph 重放后按字节比较召回的 KV。C4 的 value 与 scale 分区分别参与比较。
+
+```bash
+TRITON_INTERPRET=1 python -m pytest -c /dev/null -q test/manual/kernels/test_echo_cache.py
+# 在装有本仓库 SGLang 和所需 CUDA 依赖的 NVIDIA 节点
+python -m pytest -q test/manual/kernels/test_echo_cache.py
+```
+
+运行模型基准时，两种 ECHO 配置使用相同的请求、采样方式和并发，比较输出 token、逐步延迟和吞吐。对应论文图 18，分别记录不同上下文长度、batch size 和命中率下的 Indexer 时间、Guaranteed Recall 时间，以及两者的总时间。选择压缩后仍超过 Top-k 的上下文，并包括请求交错结束和槽位复用的批次。用 Nsight Systems 检查 Decode 图中的 indexer、recall 和 attention 顺序，用设备计数器或 profiler 确认带宽和时间。离线编译和 CPU 元数据测试无法给出端到端性能或精度结论。

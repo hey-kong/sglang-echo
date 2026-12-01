@@ -531,6 +531,8 @@ class HiSparseSpecSwapManager:
 
 
 class HiSparseCoordinator:
+    echo = None
+
     def __init__(
         self,
         req_to_token_pool: ReqToTokenPool,
@@ -546,6 +548,10 @@ class HiSparseCoordinator:
         swap_in_block_size: int = 960,
         shared_index_layers: Optional[List[bool]] = None,
         num_draft_tokens: int = 0,
+        echo_pool_size: Optional[int] = None,
+        echo_alpha: float = 0.5,
+        echo_prefetch_fraction: float = 0.01,
+        max_running_requests: Optional[int] = None,
     ):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -645,6 +651,16 @@ class HiSparseCoordinator:
             self.device_buffer_size + self.mem_pool_device.page_size
         )
 
+        echo_enabled = echo_pool_size is not None
+        if echo_enabled:
+            if num_draft_tokens or get_parallel().pp_size != 1 or self.skip_io:
+                raise ValueError(
+                    "ECHO requires single-step decode, PP=1 and KV transfers enabled"
+                )
+            self.padded_buffer_size = (
+                self.page_size
+            )  # private page for the newest KV only
+
         self.req_to_device_buffer = torch.zeros(
             (max_num_req_slots, self.padded_buffer_size),
             dtype=torch.int64,
@@ -675,20 +691,23 @@ class HiSparseCoordinator:
 
         # initialize data structures for swap-in kernel
         layer_num = self.mem_pool_device.layer_num
+        layer_buffer_width = 0 if echo_enabled else self.padded_buffer_size
         self.req_device_buffer_tokens = torch.full(
-            (layer_num, max_num_req_slots, self.padded_buffer_size),
+            (layer_num, max_num_req_slots, layer_buffer_width),
             -1,
             dtype=torch.int32,
             device=device,
         )
         self.req_device_buffer_token_locs = torch.full(
-            (layer_num, max_num_req_slots, self.padded_buffer_size),
+            (layer_num, max_num_req_slots, layer_buffer_width),
             -1,
             dtype=torch.int32,
             device=device,
         )
         self._lru_init = torch.arange(
-            self.device_buffer_size, dtype=torch.int16, device=device
+            0 if echo_enabled else self.device_buffer_size,
+            dtype=torch.int16,
+            device=device,
         )
         self.lru_slots = (
             self._lru_init.view(1, 1, -1)
@@ -731,8 +750,20 @@ class HiSparseCoordinator:
         # staging already backed up all prefill tokens.  Cleared after one step.
         self._skip_first_backup = [False] * max_num_req_slots
 
+        self.echo = None
+        if echo_enabled:
+            from sglang.kernels.ops.kvcache.echo import EchoCache
+
+            self.echo = EchoCache(
+                self,
+                echo_pool_size,
+                max_running_requests or req_to_token_pool.size,
+                echo_alpha,
+                echo_prefetch_fraction,
+            )
+
         self._init_shared_index_prefetch(
-            shared_index_layers=shared_index_layers,
+            shared_index_layers=None if echo_enabled else shared_index_layers,
             layer_num=layer_num,
             max_num_req_slots=max_num_req_slots,
         )
@@ -821,6 +852,9 @@ class HiSparseCoordinator:
     def get_token_stats(self) -> HiSparseTokenStats:
         device_allocator = self.token_to_kv_pool_allocator.hisparse_attn_allocator
         device_capacity = device_allocator.size
+        if self.echo is not None:
+            # Device usage includes the reserved layer-shared cache pages.
+            device_capacity += self.echo.capacity
         device_tokens = device_capacity - device_allocator.available_size()
         host_capacity = self.mem_pool_host.size
         host_tokens = host_capacity - self.mem_pool_host.available_size()
@@ -890,6 +924,11 @@ class HiSparseCoordinator:
         """
         self.alloc_device_buffer(req)
 
+        if self.echo is not None:
+            # Direct-to-host transfer includes the tail. Recall on first use.
+            req.hisparse_staging = False
+            self._skip_first_backup[req.kv.req_pool_idx] = True
+            return
         host_len = self.host_token_len(req.kv.kv_allocated_len)
         if host_len <= self.device_buffer_size:
             # Short sequences (seq_len <= device_buffer_size): the kernel fast path
@@ -935,6 +974,28 @@ class HiSparseCoordinator:
             )
 
     def alloc_device_buffer(self, req: Req) -> None:
+        if self.echo is not None:
+            # Staging has completed. Return all prefill pages and keep just one
+            # writable page outside the shared cache for the unbacked token.
+            row = req.kv.req_pool_idx
+            length = (
+                req.extend_end if self.is_dsv4_hisparse else req.kv.kv_allocated_len
+            )
+            self.token_to_kv_pool_allocator.free_hisparse(
+                self.req_to_token_pool.req_to_token[row, :length]
+            )
+            page = self.token_to_kv_pool_allocator.hisparse_attn_allocator.alloc(
+                self.page_size
+            )
+            if page is None:
+                raise RuntimeError(
+                    "Insufficient HiSparse device space for the ECHO write page"
+                )
+            self.req_to_device_buffer[row] = page
+            self.req_device_buffer_size[row] = self.page_size
+            self.echo.latest[row] = -1
+            self.echo.ema[:, row] = float("inf")
+            return
         if self.is_dsv4_hisparse:
             allocated_len = req.extend_end
             alloc_size = self.padded_buffer_size
@@ -1105,9 +1166,34 @@ class HiSparseCoordinator:
         seq_lens_cpu: torch.Tensor,
         req_pool_indices_cpu: torch.Tensor,
     ) -> None:
+        if self.echo is not None and self.decode_producer_stream is not None:
+            # The previous graph still reads the old unbacked-token position.
+            device_module.current_stream().wait_stream(self.decode_producer_stream)
         self._eager_backup_previous_token(
             seq_lens, req_pool_indices, seq_lens_cpu, req_pool_indices_cpu
         )
+
+        if self.echo is not None:
+            if self.is_dsv4_hisparse:
+                active = seq_lens % self.compress_ratio == 0
+                req_pool_indices = req_pool_indices[active]
+                seq_lens = seq_lens[active]
+                out_cache_loc = out_cache_loc[active]
+            locs = self.token_to_kv_pool_allocator.get_last_loc_compressed(
+                out_cache_loc
+            )
+            writes = self.req_to_device_buffer[req_pool_indices, 0]
+            mapping = self.mem_pool_device.full_to_hisparse_device_index_mapping
+            if self.page_size == 1:
+                previous = mapping[locs]
+                self.token_to_kv_pool_allocator.free_hisparse_indices(
+                    previous[(previous > 0) & (previous != writes)]
+                )
+            mapping[locs] = writes
+            self.echo.latest[req_pool_indices] = (
+                seq_lens // self.compress_ratio - 1
+            ).int()
+            return
 
         if not self.is_dsv4_hisparse:
             # Grow device buffers if needed and resolve the latest-token slot.
@@ -1214,7 +1300,11 @@ class HiSparseCoordinator:
         compressed_prev_seq_lens = prev_seq_lens // self.compress_ratio
         actual_compressed_pos = compressed_prev_seq_lens - 1
 
-        buffer_slot = actual_compressed_pos.clamp(max=self.device_buffer_size)
+        buffer_slot = (
+            torch.zeros_like(actual_compressed_pos)
+            if self.echo is not None
+            else actual_compressed_pos.clamp(max=self.device_buffer_size)
+        )
 
         device_locs = self.req_to_device_buffer[backup_req_indices, buffer_slot]
 
@@ -1423,9 +1513,12 @@ class HiSparseCoordinator:
         # longer authoritative after the first rotation.
         current_cap = int(self.req_device_buffer_size[req_pool_idx])
         if current_cap > 0:
-            owned_locs = self.req_device_buffer_token_locs[
-                :, req_pool_idx, :current_cap
-            ].reshape(-1)
+            if self.echo is not None:
+                owned_locs = self.req_to_device_buffer[req_pool_idx, :current_cap]
+            else:
+                owned_locs = self.req_device_buffer_token_locs[
+                    :, req_pool_idx, :current_cap
+                ].reshape(-1)
             owned_locs = self.spec_swap.extend_owned_locs(req_pool_idx, owned_locs)
             all_hi = torch.unique(owned_locs[owned_locs > 0])
             if all_hi.numel() > 0:
@@ -1450,6 +1543,8 @@ class HiSparseCoordinator:
             req.kv.req_pool_idx,
             self.req_to_host_pool_allocated_len[req.kv.req_pool_idx],
         )
+        if self.echo is not None:
+            self.echo.release(req_pool_idx, host_indices)
         if host_indices.numel() > 0:
             self.mem_pool_host.free(host_indices)
 
@@ -1596,6 +1691,10 @@ class HiSparseCoordinator:
         With prefetch enabled, anchors swap in synchronously (recording the miss
         plan) and prefetch their skip layers' copies; skip layers just wait.
         """
+        if self.echo is not None:
+            return self.echo.recall(
+                layer_id, req_pool_indices, compressed_seq_lens, top_k_result
+            )
         if not self.enable_prefetch:
             return self._run_swap_in_kernel(
                 req_pool_indices,

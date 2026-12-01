@@ -1,5 +1,7 @@
 # SGLang: Fast inference for LLMs and multimodal models
 
+This fork includes an ECHO-style HiSparse decode baseline for GLM-5.2 and DeepSeek-V4-Flash-0731. [Configuration and validation](benchmark/echo/README.md)
+
 <p align="center" id="sglangtop">
 <img src="https://raw.githubusercontent.com/sgl-project/sglang/main/assets/logo.png" alt="SGLang" width="400">
 </p>

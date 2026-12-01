@@ -1377,7 +1377,24 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
             return torch.cat(logits_chunks, dim=0)
 
-        if self.paged_mqa_logits_backend.is_aiter():
+        coordinator = getattr(forward_batch, "hisparse_coordinator", None)
+        echo = (
+            coordinator.echo
+            if coordinator is not None and forward_batch.forward_mode.is_decode()
+            else None
+        )
+        if echo is not None:
+            logits = echo.scores(
+                layer_id,
+                q_fp8[:B],
+                kv_cache_fp8,
+                weights[:B],
+                seqlens_32,
+                block_tables,
+                forward_batch.req_pool_indices,
+                max_seq_len,
+            )
+        elif self.paged_mqa_logits_backend.is_aiter():
             logits = aiter_paged_mqa_logits(
                 q_fp8,
                 kv_cache_fp8,
@@ -1448,6 +1465,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # NOTE(dark): logits should be cleaned in topk_transform
         self._mask_init_and_local_tokens(logits, seqlens_32)
         topk_result = metadata.topk_transform(logits, self.index_topk)
+        if echo is not None:
+            echo.observe(
+                layer_id,
+                logits,
+                topk_result,
+                seqlens_32,
+                forward_batch.req_pool_indices,
+            )
         # Restore possible padding exist in the hidden states.
         if not _is_hip and q_offset < q_fp8.shape[0]:
             pad_len = q_fp8.shape[0] - q_offset

@@ -1039,7 +1039,22 @@ class ModelRunner:
         hisparse_top_k = getattr(
             self.model_config.hf_text_config, "index_topk", hisparse_cfg.top_k
         )
+        echo_config = hisparse_cfg.sparse_extra_config or {}
+        if echo_config.get("echo_pool_size") is not None:
+            if (
+                get_exec().overlap.enable_two_batch_overlap
+                or get_parallel().dcp_enabled
+                or getattr(self.model_config.hf_text_config, "index_kpool", 1) > 1
+                or get_exec().kernel.enable_deepseek_v4_fp4_indexer
+            ):
+                raise ValueError(
+                    "ECHO requires the unpooled FP8 indexer and single-batch execution with DCP=1"
+                )
         self.hisparse_coordinator = HiSparseCoordinator(
+            echo_pool_size=echo_config.get("echo_pool_size"),
+            echo_alpha=echo_config.get("echo_alpha", 0.5),
+            echo_prefetch_fraction=echo_config.get("echo_prefetch_fraction", 0.01),
+            max_running_requests=self.max_running_requests,
             req_to_token_pool=self.req_to_token_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             top_k=hisparse_top_k,

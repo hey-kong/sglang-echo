@@ -1080,23 +1080,53 @@ class C4IndexerBackendMixin:
                 c4_indexer_kv_cache.shape[0], 64, 1, head_dim_with_sf
             )
 
+            echo = hisparse_coordinator.echo if hisparse_decode else None
+            if echo is not None:
+                echo_layer = token_to_kv_pool.layer_mapping[
+                    c4_indexer.layer_id
+                ].compress_layer_id
+                echo_reqs = match_num_queries(forward_batch.req_pool_indices, value=0)
+
             def run_paged_indexer(
                 rows: slice,
                 metadata: torch.Tensor,
                 topk_plan: Optional[torch.Tensor] = None,
             ) -> None:
                 row_q = (q[0][rows], q[1][rows]) if isinstance(q, tuple) else q[rows]
-                logits = fn(
-                    row_q,
-                    c4_indexer_kv_cache,
-                    weights[rows],
-                    _c4sl[rows],
-                    page_table[rows],
-                    metadata,
-                    indexer_metadata.max_compressed_seq_len,
-                    False,
-                )
+                if echo is not None:
+                    # Keep the native row chunking and exact C4 Top-k plan.
+                    logits = echo.scores(
+                        echo_layer,
+                        row_q,
+                        c4_indexer_kv_cache,
+                        weights[rows],
+                        c4_seq_lens[rows],
+                        page_table[rows],
+                        echo_reqs[rows],
+                        indexer_metadata.max_compressed_seq_len,
+                        rows.start or 0,
+                    )
+                else:
+                    logits = fn(
+                        row_q,
+                        c4_indexer_kv_cache,
+                        weights[rows],
+                        _c4sl[rows],
+                        page_table[rows],
+                        metadata,
+                        indexer_metadata.max_compressed_seq_len,
+                        False,
+                    )
                 run_topk_transform(rows, logits, topk_plan)
+                if echo is not None:
+                    echo.observe(
+                        echo_layer,
+                        logits,
+                        raw_indices[rows],
+                        c4_seq_lens[rows],
+                        echo_reqs[rows],
+                        rows.start or 0,
+                    )
 
             deep_gemm_metadata = indexer_metadata.deep_gemm_metadata
             if isinstance(deep_gemm_metadata, list):
