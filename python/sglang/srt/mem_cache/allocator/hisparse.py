@@ -309,6 +309,7 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             logical_attn_allocator._kvcache.c4_kv_pool, HiSparseC4DevicePool
         )
         self.compress_ratio = 4
+        self.echo_decode = False
 
         self.hisparse_kvcache = logical_attn_allocator._kvcache.c4_kv_pool
         self._size_full = logical_attn_allocator.size_full
@@ -413,6 +414,14 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self.logical_attn_allocator.full_available_size(),
             self.hisparse_attn_allocator.available_size() * self.compress_ratio,
         )
+
+    def check_decode_capacity(self, **kwargs) -> bool:
+        # ECHO requests already own their C4 write page. Only the logical
+        # full/SWA allocator grows in alloc_decode. Admission still accounts
+        # for the private page and the physical C4 pool.
+        if self.echo_decode:
+            return self.logical_attn_allocator.check_decode_capacity(**kwargs)
+        return super().check_decode_capacity(**kwargs)
 
     def swa_available_size(self):
         return self.logical_attn_allocator.swa_available_size()

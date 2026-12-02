@@ -37,8 +37,9 @@ inline IndexVector indices(View v) {
 struct Pool {
   int* reverse;  // resident slot, -1 absent, -2 copy claimed, <= -3 in scratch
   int* owner;    // cache slot -> host id
-  bool* free;
-  int* priority;
+  const int* free_slots;
+  int64_t* priority;
+  const int64_t* epoch;
   const int* candidates;
   int* plan;
   char* stage_kv;
@@ -55,8 +56,9 @@ struct Pool {
 inline Pool pool(
     View reverse,
     View owner,
-    View free,
+    View free_slots,
     View priority,
+    View epoch,
     View candidates,
     View plan,
     View stage_kv,
@@ -72,8 +74,9 @@ inline Pool pool(
   return {
       ptr<int>(reverse),
       ptr<int>(owner),
-      ptr<bool>(free),
-      ptr<int>(priority),
+      ptr<int>(free_slots),
+      ptr<int64_t>(priority),
+      ptr<int64_t>(epoch),
       ptr<int>(candidates),
       ptr<int>(plan),
       ptr<char>(stage_kv),
@@ -102,75 +105,75 @@ __device__ void copy_record(char* dst, int target, const char* src, int source, 
   }
 }
 
+// Claim all absent candidates in a score tile in parallel. Only successful
+// claims contend for the per-row budget, once per warp rather than per token.
 template <bool C4>
-__device__ void prefetch(Pool p, int row, int host_id, int* budget, int limit) {
+__device__ void prefetch_tile(Pool p, int row, int req, int pos, unsigned candidates, int* budget, int limit) {
+  int lane = threadIdx.x % 32;
+  bool candidate = (candidates >> lane) & 1u;
+  int host_id = candidate ? p.hosts[int64_t(req) * p.host_stride + pos + lane] : -1;
+  bool claimed = host_id >= 0 && atomicCAS(p.reverse + host_id, -1, -2) == -1;
+  unsigned claims = __ballot_sync(0xffffffff, claimed);
+  if (!claims) return;
+  int start = 0;
+  if (lane == 0) {
+    start = atomicAdd(budget, 0);
+    while (start < limit) {
+      int next = start + min(__popc(claims), limit - start);
+      int old = atomicCAS(budget, start, next);
+      if (old == start) break;
+      start = old;
+    }
+  }
+  start = __shfl_sync(0xffffffff, start, 0);
+  int ticket = start + __popc(claims & ((1u << lane) - 1));
   int stage = -1;
-  if ((threadIdx.x % 32) == 0 && host_id >= 0 && atomicCAS(p.reverse + host_id, -1, -2) == -1) {
-    // Reserve a ticket only if room remains. The counter is also the exact
-    // length of the scratch mapping to clean up after guaranteed recall.
-    int used = atomicAdd(budget, 0);
-    while (used < limit) {
-      int old = atomicCAS(budget, used, used + 1);
-      if (old == used) {
-        stage = row * p.stage_width + used;
-        p.stage_hosts[stage] = host_id;
-        break;
-      }
-      used = old;
+  if (claimed) {
+    if (ticket < limit) {
+      stage = row * p.stage_width + ticket;
+      p.stage_hosts[stage] = host_id;
     }
     atomicExch(p.reverse + host_id, stage >= 0 ? -3 - stage : -1);
   }
-  stage = __shfl_sync(0xffffffff, stage, 0);
-  if (stage >= 0) copy_record<C4>(p.stage_kv, stage, p.src, host_id, p.bytes);
+  unsigned copies = __ballot_sync(0xffffffff, stage >= 0);
+  while (copies) {
+    int leader = __ffs(copies) - 1;
+    int src = __shfl_sync(0xffffffff, host_id, leader);
+    int dst = __shfl_sync(0xffffffff, stage, leader);
+    copy_record<C4>(p.stage_kv, dst, p.src, src, p.bytes);
+    copies &= copies - 1;
+  }
 }
 
 template <bool C4>
-__global__ void recall(
-    Pool p,
-    IndexVector reqs,
-    IndexVector lens,
-    const int* top,
-    int width,
-    int stride,
-    const int* sources,
-    int source_stride) {
-  int row = blockIdx.y;
-  if (row >= *p.real_rows) return;
-  int req = reqs[row];
-  int col = blockIdx.x * 4 + threadIdx.x / 32;
-  if (req == 0 || p.latest[req] == -2 || col >= width) return;
-  int pos = top[int64_t(row) * stride + col];
-  if (pos < 0 || pos >= lens[row] || pos == p.latest[req]) return;
-  int host_id = p.hosts[int64_t(req) * p.host_stride + pos];
-  if (host_id < 0) asm volatile("trap;");
-  int source = sources[int64_t(row) * source_stride + col];
-  if (source == -2) return;
-  int slot = 0;
-  if ((threadIdx.x % 32) == 0) {
-    int i = atomicAdd(p.plan + 5, 1);
-    slot = p.candidates[i];
-    int victim = p.owner[slot];
-    if (victim >= 0) p.reverse[victim] = -1;
-    p.owner[slot] = host_id;
-    p.free[slot] = false;
-    p.priority[slot] = 254;  // same age as this step's protected hits
-    p.reverse[host_id] = slot;
+__global__ void recall(Pool p, const int2* misses) {
+  int need = p.plan[0];
+  int from_free = p.plan[5];
+  for (int i = blockIdx.x * 4 + threadIdx.x / 32; i < need; i += gridDim.x * 4) {
+    int2 item = misses[i];
+    if (item.x < 0) asm volatile("trap;");  // selected KV must have backing storage
+    int slot = i < from_free ? p.free_slots[p.plan[6] + i] : p.candidates[i - from_free];
+    if (threadIdx.x % 32 == 0) {
+      int victim = p.owner[slot];
+      if (victim >= 0) p.reverse[victim] = -1;
+      p.owner[slot] = item.x;
+      p.priority[slot] = *p.epoch;
+      p.reverse[item.x] = slot;
+    }
+    bool staged = item.y <= -3;
+    copy_record<C4>(p.dst, p.first_slot + slot, staged ? p.stage_kv : p.src, staged ? -3 - item.y : item.x, p.bytes);
   }
-  slot = __shfl_sync(0xffffffff, slot, 0);
-  bool staged = source <= -3;
-  copy_record<C4>(p.dst, p.first_slot + slot, staged ? p.stage_kv : p.src, staged ? -3 - source : host_id, p.bytes);
 }
 
 template <bool C4>
 void launch_recall(
-    View reqs,
-    View lens,
-    View top,
-    View sources,
+    View misses,
+    int max_misses,
     View rev,
     View owner,
-    View free,
+    View free_slots,
     View priority,
+    View epoch,
     View candidates,
     View plan,
     View stage_kv,
@@ -186,8 +189,9 @@ void launch_recall(
   auto p = pool(
       rev,
       owner,
-      free,
+      free_slots,
       priority,
+      epoch,
       candidates,
       plan,
       stage_kv,
@@ -200,17 +204,9 @@ void launch_recall(
       dst,
       first,
       bytes);
-  int k = top.shape()[1];
-  host::LaunchKernel(dim3((k + 3) / 4, reqs.numel()), 128, top.device())(
-      recall<C4>,
-      p,
-      indices(reqs),
-      indices(lens),
-      ptr<int>(top),
-      k,
-      int(top.strides()[0]),
-      ptr<int>(sources),
-      int(sources.strides()[0]));
+  int sms = host::runtime::get_sm_count(misses.device().device_id);
+  int blocks = std::min((max_misses + 3) / 4, 4 * sms);
+  host::LaunchKernel(dim3(blocks), 128, misses.device())(recall<C4>, p, ptr<int2>(misses));
 }
 
 // Single-producer/single-consumer handoff for a shared-memory ring. Acquire /
@@ -371,15 +367,17 @@ __global__ void indexer(
       await_stage(s_ready[ps], 2 * (n / PStages) + 1);
       // Once the shared row budget has been exhausted, drain the ring without
       // looking up host IDs or contending for their slot claims.
-      int room = lane == 0 && limit > 0 && newest != -2 && atomicAdd(budgets + global_row, 0) < limit;
-      bool candidate = __shfl_sync(0xffffffff, room, 0) && lane < T && pos + lane < len && pos + lane != newest &&
+      bool candidate = limit > 0 && newest != -2 && lane < T && pos + lane < len && pos + lane != newest &&
                        scores[ps][lane] > threshold;
       unsigned mask = __ballot_sync(0xffffffff, candidate);
       publish(s_ready[ps], 2 * (n / PStages) + 2);
-      while (mask) {
-        int token = pos + __ffs(mask) - 1;
-        prefetch<C4>(p, global_row, p.hosts[int64_t(req) * p.host_stride + token], budgets + global_row, limit);
-        mask &= mask - 1;
+      if (mask) {
+        int used = lane == 0 ? atomicAdd(budgets + global_row, 0) : 0;
+        if (__shfl_sync(0xffffffff, used, 0) >= limit) {
+          limit = 0;  // monotonically exhausted until this layer's recall
+        } else {
+          prefetch_tile<C4>(p, global_row, req, pos, mask, budgets + global_row, limit);
+        }
       }
     }
   }
@@ -400,8 +398,9 @@ void launch_indexer(
     int row_offset,
     View rev,
     View owner,
-    View free,
+    View free_slots,
     View priority,
+    View epoch,
     View candidates,
     View plan,
     View stage_kv,
@@ -417,8 +416,9 @@ void launch_indexer(
   auto p = pool(
       rev,
       owner,
-      free,
+      free_slots,
       priority,
+      epoch,
       candidates,
       plan,
       stage_kv,
@@ -432,7 +432,11 @@ void launch_indexer(
       first,
       bytes);
   int heads = weights.shape()[1], width = out.shape()[1], rows = out.shape()[0];
-  int splits = std::min((width + 15) / 16, std::max(1, 256 / rows));
+  int tiles = (width + 15) / 16;
+  int sms = host::runtime::get_sm_count(query.device().device_id);
+  // Populate multiple CTAs per SM for small batches. Large batches also
+  // split long rows: a single compute warp should not walk the entire row.
+  int splits = std::min(tiles, std::max((4 * sms + rows - 1) / rows, std::min(32, (tiles + 15) / 16)));
   host::LaunchKernel(dim3(splits, rows), fraction > 0 ? 96 : 64, query.device(), heads * 128)(
       fraction > 0 ? indexer<C4, true> : indexer<C4, false>,
       p,

@@ -24,6 +24,30 @@ def ints(data):
     return torch.tensor(data, dtype=torch.int32, device=device)
 
 
+def test_backup_gather_extends_only_the_exhausted_host_page():
+    pool = torch.tensor([[-1] * 4, [6, 7, -1, -1], [4, 5, -1, -1]])
+    allocated = torch.tensor([0, 2, 2])
+    calls = []
+
+    def extend(mapping, lengths, req, pos, size):
+        calls.append((req, pos, size))
+        mapping[req, pos : pos + 2] = torch.tensor([8, 9])
+        lengths[req] += 2
+
+    cache = echo.EchoCache.__new__(echo.EchoCache)
+    cache.c = SimpleNamespace(
+        req_to_host_pool=pool,
+        req_to_host_pool_allocated_len=allocated,
+        compress_ratio=4,
+        mem_pool_host=SimpleNamespace(alloc_paged_token_slots=extend),
+    )
+    slots = cache.backup_host_locs(
+        [2, 0], [1, 0, 2], [9, 7, 13], torch.tensor([2, 1]), torch.tensor([2, 1])
+    )
+    assert slots.tolist() == [8, 7]
+    assert calls == [(2, 2, 1)]
+
+
 @pytest.mark.skipif(
     not (interpreter or on_gpu), reason="requires Triton interpreter or CUDA"
 )
@@ -32,9 +56,13 @@ def test_protect_age_and_release():
     # position 1 is the newest, unbacked token in its private write page.
     owner = ints([0, 2, 1, -1])
     reverse = ints([0, 2, 1, -1])
-    ages = ints([22, 1, 97, -1])
-    free = owner < 0
-    plan = ints([0] * 6)
+    epoch = torch.tensor([2**31], dtype=torch.int64, device=device)
+    priority = ints([22, 1, 97, 0]).long()
+    plan = ints([-1] * 9)
+    hist = ints([-1] * 256)
+    echo._begin_step[(1,)](epoch, plan, hist)
+    assert epoch.item() == 2**31 + 1
+    assert not hist.any() and not plan.any()
     latest = ints([-1, -1, 1])
     writes = ints([0, 44, 45])
     hosts = ints([[-1, -1], [0, 1], [2, 3]]).long()
@@ -42,42 +70,56 @@ def test_protect_age_and_release():
     lens = ints([2, 2, 2])
     top = ints([[0, -1], [0, 1], [0, 1]])
     output = torch.empty_like(top)
-    args = (
+    echo._lookup[(3, 1)](
         reqs,
         lens,
         top,
         hosts,
         reverse,
-        ages,
+        priority,
+        epoch,
         latest,
         writes,
         ints([2]),
         output,
         plan,
+        ints([-1] * 12),
         64,
         2,
         2,
         1,
         2,
         2,
+        4,
     )
-    echo._lookup[(3, 1)](*args, True, 4)
-    assert ages.tolist() == [255, 255, 97, -1]
+    assert priority.tolist() == [epoch.item(), epoch.item(), 97, 0]
     assert plan[0].item() == 0
-    candidates = ints([-1] * 4)
-    echo._candidates[(1,)](free, ages, candidates, plan, 4, 4)
-    assert ages.tolist() == [254, 254, 96, -1]
-    echo._lookup[(3, 1)](*args, False, 4)
     assert output.tolist() == [[64, -1], [65, 45], [-1, -1]]
     owners = torch.stack([owner, ints([1, -1, 2, 0])])
     rev = torch.stack([reverse, ints([3, 0, 2, -1])])
-    priority = torch.stack([ages, ints([19, -1, 254, 88])])
-    free = owners < 0
-    echo._release[(1, 2)](hosts[1], rev, owners, free, priority, 2, 4, 4, 4)
-    assert torch.equal(free, owners < 0)
-    assert torch.all(priority[free] == -1)
+    stamps = torch.stack([priority, ints([19, 0, 254, 88]).long()])
+    free_slots, counts = ints([[3, -1, -1, -1], [1, -1, -1, -1]]), ints([1, 1])
+    # Duplicate releases, absent IDs and padding must not push duplicate slots.
+    echo._release[(2, 2)](
+        ints([0, 1, 0, -1, 3]).long(),
+        rev,
+        owners,
+        free_slots,
+        counts,
+        stamps,
+        5,
+        4,
+        4,
+        4,
+    )
     assert owners.tolist() == [[-1, 2, -1, -1], [-1, -1, 2, -1]]
     assert rev.tolist() == [[-1, -1, 1, -1], [-1, -1, 2, -1]]
+    assert torch.equal(stamps == 0, owners < 0)
+    assert counts.tolist() == [3, 3]
+    for row in (0, 1):
+        assert set(free_slots[row, :3].tolist()) == set(
+            torch.where(owners[row] < 0)[0].tolist()
+        )
 
 
 @pytest.mark.skipif(
@@ -118,21 +160,62 @@ def test_lowest_priority_slots_across_blocks(need):
     n = 777
     slot = torch.arange(n, device=device, dtype=torch.int32)
     free = slot % 23 == 0
-    priority = torch.where(free, -1, 1 + slot * 37 % 254)
-    priority[(slot % 79 == 1) & ~free] = 255
-    expected = priority[priority != 255].sort().values[:need]
-    indices = torch.full_like(priority, -1)
-    plan = ints([need, 0, 0, 0, 0, 0])
+    epoch = ints([300]).long()
+    stamps = (1 + slot * 37 % 299).long()
+    stamps[free] = 0
+    stamps[(slot % 79 == 1) & ~free] = epoch.item()
+    before = stamps.clone()
+    ages = (epoch - stamps).clamp(max=254)
+    eligible = ~free & (stamps != epoch.item())
+    free_slots = torch.where(free)[0]
+    count = ints([free_slots.numel()])
+    indices = torch.full_like(slot, -1)
+    plan = ints([need] + [0] * 8)
     hist = ints([0] * 256)
-    echo._histogram[(4,)](free, priority, plan, hist, n, 256)
-    echo._cutoff[(1,)](plan, hist)
-    before = priority.clone()
-    echo._candidates[(4,)](free, priority, indices, plan, n, 256)
-    chosen = indices[:need]
+    echo._histogram[(4,)](stamps, epoch, count, plan, hist, n, 256)
+    echo._cutoff[(1,)](plan, hist, count)
+    echo._candidates[(4,)](stamps, epoch, indices, plan, n, 256)
+    take = min(need, free_slots.numel())
+    assert count.item() == free_slots.numel() - take
+    if take:
+        assert plan[6].item() == count.item()
+    assert plan[5].item() == take
+    victims = need - take
+    if victims == 0:
+        assert not hist.any()
+    chosen = indices[:victims].long()
+    assert chosen.unique().numel() == victims
+    assert eligible[chosen].all()
+    assert (indices[victims:] == -1).all()
+    expected = ages[eligible].sort(descending=True).values[:victims]
+    torch.testing.assert_close(ages[chosen].sort(descending=True).values, expected)
+    torch.testing.assert_close(stamps, before)
+
+
+@pytest.mark.skipif(
+    not (interpreter or on_gpu), reason="requires Triton interpreter or CUDA"
+)
+@pytest.mark.parametrize("available_in_window", [0, 7, 80])
+def test_clock_window_and_protected_spill(available_in_window):
+    # The rotating window wraps at the physical end. Force an overprotected
+    # window and check both the partial and full spill paths.
+    n, now, need, window = 3503, 100, 48, 2048
+    epoch = ints([now]).long()
+    stamps = torch.full((n,), now, dtype=torch.int64, device=device)
+    rotated = (now * 2053 + torch.arange(n, device=device)) % n
+    stamps[rotated[:available_in_window]] = 1
+    stamps[rotated[window : window + need]] = 2
+    plan, hist, free_count = ints([need] + [0] * 8), ints([0] * 256), ints([0])
+    indices = ints([-1] * n)
+    grid = ((n + 255) // 256,)
+    echo._histogram[grid](stamps, epoch, free_count, plan, hist, n, 256)
+    echo._cutoff[(1,)](plan, hist, free_count)
+    echo._candidates[grid](stamps, epoch, indices, plan, n, 256)
+    chosen = indices[:need].long()
     assert chosen.unique().numel() == need
-    assert (indices[need:] == -1).all()
-    torch.testing.assert_close(before[chosen.long()].sort().values, expected)
-    torch.testing.assert_close(priority[~free], (before[~free] - 1).clamp_min(1))
+    assert (chosen >= 0).all() and (indices[need:] == -1).all()
+    assert (stamps[chosen] == 1).sum().item() == min(need, available_in_window)
+    assert (stamps[chosen] == 2).sum().item() == max(0, need - available_in_window)
 
 
 @pytest.mark.skipif(
@@ -145,9 +228,10 @@ def test_duplicate_misses_and_unused_predictions():
     hosts = ints([[-1] * 4, [0, 1, 2, 3]]).long()
     top = ints([[0, 1, 3, 1, 3, -1]])
     reverse = ints([3, -3, -4, -1])
-    priority = ints([-1, -1, -1, 9])
-    sources = torch.empty_like(top)
-    plan = ints([0] * 6)
+    priority = ints([0, 0, 0, 9]).long()
+    result = torch.empty_like(top)
+    misses = ints([[-99, -99]] * top.numel())
+    plan = ints([0] * 9)
     echo._lookup[(1, 3)](
         reqs,
         lens,
@@ -155,30 +239,58 @@ def test_duplicate_misses_and_unused_predictions():
         hosts,
         reverse,
         priority,
+        ints([27]).long(),
         ints([-2, -1]),
         ints([0, 64]),
         ints([1]),
-        sources,
+        result,
         plan,
+        misses,
         64,
         4,
         6,
         1,
         6,
         6,
-        True,
         2,
     )
-    assert sorted(sources.flatten().tolist()) == [-3, -2, -2, -2, -2, -1]
+    assert result.tolist() == [[67, -3, -5, -3, -5, -1]]
     assert plan[0].item() == 2
-    assert priority[-1].item() == 255
+    assert sorted(misses[:2].tolist()) == [[1, -3], [3, -1]]
+    assert (misses[2:] == -99).all()
+    assert priority[-1].item() == 27
     assert reverse.tolist() == [3, -2, -4, -2]
-    # The copy kernel has promoted host 1 and filled host 3. Only host 2's
-    # temporary mapping should be removed, even when scratch slots are reused.
+    # Simulate the copy kernel publishing its two mappings.
     reverse[1] = 0
     reverse[3] = 1
     echo._discard_prefetch[(1, 1)](ints([1, 2, -1, -1]), ints([2]), reverse, 4, 4)
+    echo._resolve[(1, 3)](result, reverse, plan, 64, 6, 6, 2)
     assert reverse.tolist() == [3, 0, -1, 1]
+    assert result.tolist() == [[67, 64, 65, 64, 65, -1]]
+
+
+@pytest.mark.skipif(
+    not (interpreter or on_gpu), reason="requires Triton interpreter or CUDA"
+)
+def test_c4_maps_only_completed_groups():
+    reqs, lens = ints([2, 3, 0, 1, 4]), ints([8, 6, 4, 12, 0])
+    writes = ints([[0, 0], [64, 65], [128, 129], [192, 193], [256, 257]]).long()
+    mapping = ints([0] * 8).long()
+    latest = ints([-2, 1, -1, 0, -1])
+    echo._map_c4_write[(2,)](
+        reqs,
+        lens,
+        ints([19, 5, 3, 11, 0]).long(),
+        writes,
+        mapping,
+        latest,
+        5,
+        2,
+        4,
+        4,
+    )
+    assert mapping.tolist() == [0, 0, 64, 0, 128, 0, 0, 0]
+    assert latest.tolist() == [-2, 2, 1, 0, -1]
 
 
 @pytest.mark.parametrize("c4", [False, True])
@@ -223,6 +335,7 @@ def test_fused_index_and_graph_recall(c4):
         # The test pool reserves a full C4 page, twice the exact working set.
         capacity, c.page_size = 64, 64
     cache = echo.EchoCache(c, capacity, 2, 0.5, 0.001)
+    assert cache.stage_width == k
     q = torch.randn((2, heads, 128), device=device).to(torch.float8_e4m3fn)
     keys = torch.randn((2 * n, 128), device=device).to(torch.float8_e4m3fn)
     weights = torch.randn((2, heads), device=device)
@@ -295,7 +408,8 @@ def test_fused_index_and_graph_recall(c4):
     cache.observe(0, logits, selected, lens, reqs)
     cache.recall(0, reqs, lens, selected)
     assert (cache.reverse >= -1).all()
-    assert torch.equal(cache.free, cache.owner < 0)
+    assert torch.equal(cache.priority == 0, cache.owner < 0)
+    assert cache.free_count.item() == capacity - cache.owner.ge(0).sum().item()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         actual_scores = cache.scores(0, q, packed, weights, lens, pages, reqs, n)

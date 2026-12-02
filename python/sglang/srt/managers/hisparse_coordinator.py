@@ -761,6 +761,8 @@ class HiSparseCoordinator:
                 echo_alpha,
                 echo_prefetch_fraction,
             )
+            if self.is_dsv4_hisparse:
+                self.token_to_kv_pool_allocator.echo_decode = True
 
         self._init_shared_index_prefetch(
             shared_index_layers=None if echo_enabled else shared_index_layers,
@@ -1175,10 +1177,8 @@ class HiSparseCoordinator:
 
         if self.echo is not None:
             if self.is_dsv4_hisparse:
-                active = seq_lens % self.compress_ratio == 0
-                req_pool_indices = req_pool_indices[active]
-                seq_lens = seq_lens[active]
-                out_cache_loc = out_cache_loc[active]
+                self.echo.map_c4_write(req_pool_indices, seq_lens, out_cache_loc)
+                return
             locs = self.token_to_kv_pool_allocator.get_last_loc_compressed(
                 out_cache_loc
             )
@@ -1273,13 +1273,14 @@ class HiSparseCoordinator:
         # Build the list of batch positions that need a host backup.
         # Skip the first decode step after staging (prefill already backed up),
         # and skip non-aligned steps that did not produce a new compressed token.
+        cpu_reqs = req_pool_indices_cpu.tolist()
+        cpu_lens = seq_lens_cpu.tolist()
         backup_indices = []
-        for i in range(len(seq_lens_cpu)):
-            req_idx = int(req_pool_indices_cpu[i])
+        for i, req_idx in enumerate(cpu_reqs):
             if self._skip_first_backup[req_idx]:
                 self._skip_first_backup[req_idx] = False
                 continue
-            if (int(seq_lens_cpu[i]) - 1) % self.compress_ratio == 0:
+            if (cpu_lens[i] - 1) % self.compress_ratio == 0:
                 backup_indices.append(i)
 
         if not backup_indices:
@@ -1300,27 +1301,31 @@ class HiSparseCoordinator:
         compressed_prev_seq_lens = prev_seq_lens // self.compress_ratio
         actual_compressed_pos = compressed_prev_seq_lens - 1
 
-        buffer_slot = (
-            torch.zeros_like(actual_compressed_pos)
-            if self.echo is not None
-            else actual_compressed_pos.clamp(max=self.device_buffer_size)
-        )
-
-        device_locs = self.req_to_device_buffer[backup_req_indices, buffer_slot]
-
-        host_locs_list = []
-        for i in backup_indices:
-            req_idx = int(req_pool_indices_cpu[i])
-            start_pos = (int(seq_lens_cpu[i]) - 1) // self.compress_ratio - 1
-            host_locs = self.mem_pool_host.alloc_paged_token_slots(
-                self.req_to_host_pool,
-                self.req_to_host_pool_allocated_len,
-                req_idx,
-                start_pos,
-                1,
+        if self.echo is not None:
+            device_locs = self.req_to_device_buffer[backup_req_indices, 0]
+            host_locs = self.echo.backup_host_locs(
+                backup_indices,
+                cpu_reqs,
+                cpu_lens,
+                backup_req_indices,
+                actual_compressed_pos,
             )
-            host_locs_list.append(host_locs)
-        host_locs = torch.cat(host_locs_list)
+        else:
+            buffer_slot = actual_compressed_pos.clamp(max=self.device_buffer_size)
+            device_locs = self.req_to_device_buffer[backup_req_indices, buffer_slot]
+            host_locs_list = []
+            for i in backup_indices:
+                req_idx = cpu_reqs[i]
+                start_pos = (cpu_lens[i] - 1) // self.compress_ratio - 1
+                host_locs = self.mem_pool_host.alloc_paged_token_slots(
+                    self.req_to_host_pool,
+                    self.req_to_host_pool_allocated_len,
+                    req_idx,
+                    start_pos,
+                    1,
+                )
+                host_locs_list.append(host_locs)
+            host_locs = torch.cat(host_locs_list)
 
         self.wait_for_pending_backup()
         schedule_stream = device_module.current_stream()

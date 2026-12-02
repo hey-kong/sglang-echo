@@ -92,6 +92,29 @@ class TestHiSparseDecodeRemap(CustomTestCase):
 
 
 class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
+    def test_echo_decode_grows_only_logical_pages_after_admission(self):
+        allocator = object.__new__(DeepSeekV4HiSparseTokenToKVPoolAllocator)
+        allocator.logical_attn_allocator = MagicMock()
+        allocator.hisparse_attn_allocator = MagicMock()
+        allocator.compress_ratio = 4
+        allocator.hisparse_attn_allocator.available_size.return_value = 0
+        allocator.logical_attn_allocator.available_size.return_value = 512
+        allocator.logical_attn_allocator.full_available_size.return_value = 512
+        allocator.logical_attn_allocator.check_decode_capacity.side_effect = [
+            True,
+            False,
+        ]
+        args = dict(num_tokens=256, tree_cache=None, requests=[], spec_algorithm=None)
+        allocator.echo_decode = False
+        self.assertFalse(allocator.check_decode_capacity(**args))
+        allocator.echo_decode = True
+        self.assertEqual(allocator.full_available_size(), 0)
+        self.assertTrue(allocator.check_decode_capacity(**args))
+        self.assertFalse(allocator.check_decode_capacity(**args))
+        allocator.logical_attn_allocator.check_decode_capacity.assert_called_with(
+            **args
+        )
+
     def setUp(self):
         # The code under test reads its config from the bags.
         reset_context()
