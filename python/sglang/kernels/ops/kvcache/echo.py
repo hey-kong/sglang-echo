@@ -312,6 +312,7 @@ def _observe(
     WIDTH: tl.constexpr,
     ALPHA: tl.constexpr,
     BLOCK: tl.constexpr,
+    last_exact=None,
 ):
     row = tl.program_id(0)
     req = tl.load(reqs + row)
@@ -323,20 +324,28 @@ def _observe(
     kth = tl.min(values, 0)
     prior = tl.load(ema + req)
     update = tl.where(prior == float("inf"), kth, ALPHA * prior + (1.0 - ALPHA) * kth)
-    tl.store(
-        ema + req,
-        update,
+    valid_kth = (
         (req > 0)
         & (row + offset < tl.load(real))
         & (tl.sum(valid.to(tl.int32), 0) == K)
         & (kth < float("inf"))
-        & (kth > -float("inf")),
+        & (kth > -float("inf"))
     )
+    tl.store(ema + req, update, valid_kth)
+    if last_exact is not None:
+        tl.store(last_exact + req, kth, valid_kth)
 
 
 class EchoCache:
     def __init__(
-        self, coordinator, capacity, max_batch, alpha, fraction, transfer_stats=False
+        self,
+        coordinator,
+        capacity,
+        max_batch,
+        alpha,
+        fraction,
+        transfer_stats=False,
+        c4_threshold="max_ema_last",
     ):
         from sglang.kernels.jit.utils import load_jit
 
@@ -368,6 +377,8 @@ class EchoCache:
             )
         if transfer_stats and not c.is_dsv4_hisparse:
             raise ValueError("echo_transfer_stats requires the DeepSeek-V4 C4 cache")
+        if c4_threshold not in ("ema", "max_ema_last"):
+            raise ValueError("echo_c4_threshold must be 'ema' or 'max_ema_last'")
         self.first = allocator.reserve_tail(capacity)
         self.capacity, self.alpha, self.fraction = capacity, alpha, fraction
         # Both passes are captured once. Only their device-side loop bounds
@@ -418,9 +429,19 @@ class EchoCache:
             stage_bytes = stage_slots * c.item_size_bytes
         self.stage_kv = torch.empty(stage_bytes, dtype=torch.uint8, device=c.device)
         self.prefetch_enabled = fraction > 0
-        self.ema = torch.full(
-            (layers, slots), float("inf"), device=c.device, dtype=torch.float32
+        keep_last = (
+            c.is_dsv4_hisparse
+            and self.prefetch_enabled
+            and c4_threshold == "max_ema_last"
         )
+        self.kth_scores = torch.full(
+            (2 if keep_last else 1, layers, slots),
+            float("inf"),
+            device=c.device,
+            dtype=torch.float32,
+        )
+        self.ema = self.kth_scores[0]
+        self.last_exact = self.kth_scores[1] if keep_last else None
         layout = "true" if c.is_dsv4_hisparse else "false"
         self.module = load_jit(
             "echo_cache",
@@ -492,6 +513,7 @@ class EchoCache:
             reqs,
             lens,
             self.ema[layer],
+            self.last_exact[layer] if self.last_exact is not None else None,
             self.budgets,
             self.fraction,
             logits,
@@ -517,6 +539,7 @@ class EchoCache:
                 logits.shape[1],
                 self.alpha,
                 triton.next_power_of_2(k),
+                self.last_exact[layer] if self.last_exact is not None else None,
             )
 
     def recall(self, layer, reqs, lens, top):
@@ -637,4 +660,4 @@ class EchoCache:
                 256,
             )
         self.latest[req] = -2
-        self.ema[:, req] = float("inf")
+        self.kth_scores[..., req] = float("inf")

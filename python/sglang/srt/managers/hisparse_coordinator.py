@@ -553,6 +553,7 @@ class HiSparseCoordinator:
         echo_prefetch_fraction: float = 0.01,
         max_running_requests: Optional[int] = None,
         echo_transfer_stats: bool = False,
+        echo_c4_threshold: str = "max_ema_last",
     ):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -762,6 +763,7 @@ class HiSparseCoordinator:
                 echo_alpha,
                 echo_prefetch_fraction,
                 transfer_stats=echo_transfer_stats,
+                c4_threshold=echo_c4_threshold,
             )
             if self.is_dsv4_hisparse:
                 self.token_to_kv_pool_allocator.echo_decode = True
@@ -998,7 +1000,7 @@ class HiSparseCoordinator:
             self.req_to_device_buffer[row] = page
             self.req_device_buffer_size[row] = self.page_size
             self.echo.latest[row] = -1
-            self.echo.ema[:, row] = float("inf")
+            self.echo.kth_scores[..., row] = float("inf")
             return
         if self.is_dsv4_hisparse:
             allocated_len = req.extend_end

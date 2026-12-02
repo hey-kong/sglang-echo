@@ -169,6 +169,7 @@ def test_kth_score_ema():
     scores = ints([[3, 7, 6, 0], [4, 9, 7, 3], [99, 2, 9, 8]]).float()
     top = ints([[1, 2], [0, -1], [0, 2]])
     ema = torch.full((4,), float("inf"), device=device)
+    last_exact = torch.full_like(ema, float("inf"))
     args = (
         scores,
         top,
@@ -183,12 +184,23 @@ def test_kth_score_ema():
         4,
         0.5,
         2,
+        last_exact,
     )
     echo._observe[(3,)](*args)
     assert ema.tolist() == [float("inf"), float("inf"), 6, float("inf")]
+    torch.testing.assert_close(last_exact, ema)
     scores[0, 2] = 4
     echo._observe[(3,)](*args)
     assert ema[2].item() == 5
+    assert last_exact[2].item() == 4
+    scores[0, 2] = 7
+    echo._observe[(3,)](*args)
+    assert ema[2].item() == 6
+    assert last_exact.tolist() == [float("inf"), float("inf"), 7, float("inf")]
+    # Incomplete or non-finite next observations leave both predictors intact.
+    scores[0, 2] = -float("inf")
+    echo._observe[(3,)](*args)
+    assert (ema[2].item(), last_exact[2].item()) == (6, 7)
 
 
 @pytest.mark.skipif(
@@ -363,11 +375,14 @@ def test_c4_maps_only_completed_groups():
     assert latest.tolist() == [-2, 2, 1, 0, -1]
 
 
-@pytest.mark.parametrize("c4", [False, True])
+@pytest.mark.parametrize(
+    ("c4", "threshold"),
+    [(False, "max_ema_last"), (True, "ema"), (True, "max_ema_last")],
+)
 @pytest.mark.skipif(
     interpreter or not on_gpu, reason="requires NVIDIA SM89+ and mapped host memory"
 )
-def test_fused_index_and_graph_recall(c4):
+def test_fused_index_and_graph_recall(c4, threshold):
     torch.manual_seed(9)
     n, k, heads, width = 16384, 16, 16, 32
     capacity = 2 * k
@@ -404,7 +419,10 @@ def test_fused_index_and_graph_recall(c4):
     if c4:
         # The test pool reserves a full C4 page, twice the exact working set.
         capacity, c.page_size = 64, 64
-    cache = echo.EchoCache(c, capacity, 2, 0.5, 0.001, transfer_stats=c4)
+    cache = echo.EchoCache(
+        c, capacity, 2, 0.5, 0.001, transfer_stats=c4, c4_threshold=threshold
+    )
+    assert (cache.last_exact is not None) == (c4 and threshold == "max_ema_last")
     assert cache.stage_width == k
     q = torch.randn((2, heads, 128), device=device).to(torch.float8_e4m3fn)
     keys = torch.randn((2 * n, 128), device=device).to(torch.float8_e4m3fn)
@@ -429,7 +447,24 @@ def test_fused_index_and_graph_recall(c4):
         return t[pg[..., None], torch.cat((value, scale), -1)]
 
     cache.latest[1:] = -1
-    cache.ema.fill_(-1e9)
+    if cache.last_exact is not None:
+        # Set the exact threshold to each row's maximum. Equality must skip
+        # even with a very low EMA, while guaranteed recall still supplies K.
+        first = cache.scores(0, q, packed, weights, lens, pages, reqs, n)
+        cache.last_exact[0, 1:] = first.amax(dim=1)
+        cache.ema.fill_(-1e9)
+        gated = cache.scores(0, q, packed, weights, lens, pages, reqs, n)
+        assert torch.equal(gated, first) and not cache.budgets.any()
+        selected = gated.topk(k).indices.int()
+        locs = cache.recall(0, reqs, lens, selected).cpu().long()
+        ids = selected.cpu().long() + torch.arange(2)[:, None] * n
+        torch.testing.assert_close(payload(dst.cpu(), locs), payload(src, ids))
+        assert cache.transfer_counts.sum(0).tolist() == [0, 0, 2 * k]
+        for row in (1, 2):
+            cache.release(row, host_map[row])
+        cache.latest[1:] = -1
+        cache.transfer_counts.zero_()
+    cache.kth_scores.fill_(-1e9)
     logits = cache.scores(0, q, packed, weights, lens, pages, reqs, n)
     # Independent FP32 formulation of FP8 MQA on the paged keys.
     mapped = pages.long().unsqueeze(-1) * 64 + torch.arange(64, device=device)
@@ -507,7 +542,7 @@ def test_fused_index_and_graph_recall(c4):
     # Finish row 1 and reuse its host IDs with a new payload. Row 2 stays live.
     cache.release(1, host_map[1])
     assert torch.all(cache.reverse[0, :n] == -1)
-    assert cache.ema[0, 1].isinf()
+    assert cache.kth_scores[:, 0, 1].isinf().all()
     torch.cuda.synchronize()
     src[: src.shape[0] // 2].bitwise_xor_(255)
     cache.latest[1] = -1
@@ -518,7 +553,7 @@ def test_fused_index_and_graph_recall(c4):
 
     # C4 may score row chunks before the batch-wide recall. The second chunk
     # must keep the first chunk's tickets and apply its own, shorter budget.
-    cache.ema.fill_(-1e9)
+    cache.kth_scores.fill_(-1e9)
     lengths = [n, n // 2 + 3]
     lens.copy_(ints(lengths))
     for row, length in enumerate(lengths):
