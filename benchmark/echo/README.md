@@ -49,12 +49,14 @@ python -m pytest -q test/manual/kernels/test_echo_cache.py
 
 用同一 P/D 集群、TP=4、prompt、采样参数和计时方式分别跑原生和 ECHO。D 端保留原配置：`top_k=512`、`device_buffer_size=1536`、`host_to_device_ratio=10` 和 `swap_in_block_size=960`。仅 ECHO 组再设置 `echo_pool_size=136448`、`echo_alpha=0.5` 和 `echo_prefetch_fraction=0.01`。两组沿用相同的 Decode 并发上限。每组预热，并为每次运行指定独立的 `bench_serving --output-file`。记录每组的峰值 running 和 retract，以及实际生成的 token 数。
 
-| 负载 | 并发 / 请求数 | 输出 token 总数 | 此部署已报告的原生输出 tok/s |
-| --- | --- | --- | --- |
-| 32K/8K | 256 / 256 | 2,097,152 | 2827.26 |
-| 100K/2K | 128 / 128 | 262,144 | 392.42 |
+| 负载 | 并发 / 请求数 | 每请求输入 / 输出 token | 输入 token 总数 | 输出 token 总数 | 此部署已报告的原生输出 tok/s |
+| --- | --- | --- | --- | --- | --- |
+| 32K/8K | 256 / 256 | 32,768 / 8,192 | 8,388,608 | 2,097,152 | 2827.26 |
+| 100K/2K | 128 / 128 | 102,400 / 2,048 | 13,107,200 | 262,144 | 392.42 |
 
-先为输出创建目录。完成同机配对测试后，以下命令按实际输出 token 总数除以墙钟耗时逐组比较。任一负载吞吐低于配对的原生值，命令返回 1；文件缺失、请求数或输出长度不符等返回 2。两组分别验收。
+先为输出创建目录。每份结果都须符合表中的并发、完成请求数和输入、输出总数。运行 `bench_serving` 时加上 `--output-details`，脚本会进一步检查 `input_lens` 和 `output_lens` 的条数及每条请求的长度。仅有汇总数据时，长度校验止于总数。
+
+完成同机配对测试后，以下命令按实际输出 token 总数除以墙钟耗时逐组比较。两组均达到配对的原生吞吐时返回 0，任一组吞吐下降时返回 1，结果文件缺失或负载校验失败时返回 2。
 
 ```bash
 mkdir -p results/hisparse results/echo
