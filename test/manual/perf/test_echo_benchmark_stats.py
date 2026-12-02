@@ -17,6 +17,7 @@ from sglang.benchmark import serving
         ("read timeout", False, "Timeout"),
         ("read 503", True, "HTTPError"),
         ("invalid JSON", True, "JSONDecodeError"),
+        ("legacy response", False, "ValueError"),
         ("reset", False, "HTTPError"),
     ],
 )
@@ -59,14 +60,13 @@ def test_echo_stats_benchmark_result(
     monkeypatch.setitem(serving.ASYNC_REQUEST_FUNCS, "sglang", generate)
     monkeypatch.setattr(serving.requests, "get", lambda *a, **kw: Mock(status_code=404))
     summary = {
-        "p": 100,
-        "w": 0,
-        "m": 110,
-        "per_layer": [{"c4_layer_id": 0, "p": 100, "w": 0, "m": 110}],
         "wasted_kv_bytes": 0,
         "wasted_kv_h2d_fraction": 0.0,
         "on_demand_host_records": 10,
     }
+    if failure != "legacy response":
+        counts = {"p": 100, "w": 0, "m": 110}
+        summary.update(counts, per_layer=[{"c4_layer_id": 0, **counts}])
     actions = []
 
     def post(url, **kwargs):
@@ -128,3 +128,5 @@ def test_echo_stats_benchmark_result(
         error = result["echo_transfer_stats_error"]
         assert error["type"] == error_type
         assert error["message"]
+        if failure == "legacy response":
+            assert "m, p, per_layer, w" in error["message"]

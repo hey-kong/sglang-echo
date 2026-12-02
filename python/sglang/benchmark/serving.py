@@ -1921,13 +1921,21 @@ async def benchmark(
                 )
                 response.raise_for_status()
                 stats = response.json()
+                if not isinstance(stats, dict):
+                    raise ValueError("Expected a JSON object in C4 /read response")
                 required = {
+                    "p",
+                    "w",
+                    "m",
+                    "per_layer",
                     "wasted_kv_bytes",
                     "wasted_kv_h2d_fraction",
                     "on_demand_host_records",
                 }
-                if not isinstance(stats, dict) or not required.issubset(stats):
-                    raise ValueError("Missing C4 transfer summary in /read response")
+                if missing := required.difference(stats):
+                    raise ValueError(
+                        f"Missing fields in C4 /read response: {', '.join(sorted(missing))}"
+                    )
             except (requests.RequestException, ValueError) as exc:
                 result["echo_transfer_stats_error"] = {
                     "type": type(exc).__name__,
