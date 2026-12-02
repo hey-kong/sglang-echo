@@ -24,6 +24,77 @@ def ints(data):
     return torch.tensor(data, dtype=torch.int32, device=device)
 
 
+@pytest.mark.skipif(
+    not (interpreter or on_gpu), reason="requires Triton interpreter or CUDA"
+)
+def test_c4_transfer_counts_from_budget_discard_and_miss_plan():
+    hosts = ints([[0, 1, 2, 3, 4], [-1] * 5, [5, 6, 7, -1, -1]])
+    budgets = ints([5, 0, 3])
+    counts = torch.zeros((3, 3, 3), dtype=torch.int64, device=device)
+    before = ints([41, -4, -5, 42, -7, -13, 43, -15])
+
+    def step(layer):
+        counters = counts[layer]
+        reverse = before.clone()
+        echo._cutoff[(1,)](ints([6] + [0] * 8), ints([0] * 256), ints([10]), counters)
+        echo._discard_prefetch[(3, 3)](hosts, budgets, reverse, 5, 2, counters)
+        assert reverse.tolist() == [41, -1, -1, 42, -1, -1, 43, -1]
+
+    counts[1, 0] = 2**32
+    step(1)
+    assert counts[1, 0].tolist() == [2**32 + 5, 2**32 + 3, 2**32 + 6]
+    counts.zero_()
+    step(1)
+    step(1)
+    assert counts[1].tolist() == [[10, 6, 12], [0, 0, 0], [6, 4, 0]]
+    # A second layer has only exact misses. The third is idle.
+    echo._cutoff[(1,)](ints([4] + [0] * 8), ints([0] * 256), ints([10]), counts[0])
+    assert counts.sum(dim=1).tolist() == [[0, 0, 4], [16, 10, 12], [0, 0, 0]]
+
+
+def test_c4_summary_aggregates_matching_layers_across_workers():
+    summary = echo.summarize_c4_transfers_by_layer(
+        [
+            {"per_layer": [[0, 0, 4], [16, 10, 12], [0, 0, 0]]},
+            {"per_layer": [[2, 1, 3], [1, 0, 2], [0, 0, 0]]},
+        ]
+    )
+    assert summary == {
+        "p": 19,
+        "w": 11,
+        "m": 21,
+        "wasted_kv_bytes": 584 * 11,
+        "wasted_kv_h2d_fraction": 11 / 32,
+        "on_demand_host_records": 13,
+        "per_layer": [
+            {"c4_layer_id": 0, "p": 2, "w": 1, "m": 7},
+            {"c4_layer_id": 1, "p": 17, "w": 10, "m": 14},
+            {"c4_layer_id": 2, "p": 0, "w": 0, "m": 0},
+        ],
+    }
+
+
+def test_c4_summary_after_reset():
+    summary = echo.summarize_c4_transfers_by_layer([{"per_layer": [[0, 0, 0]]}])
+    assert summary["wasted_kv_h2d_fraction"] == 0.0
+    assert summary["per_layer"] == [{"c4_layer_id": 0, "p": 0, "w": 0, "m": 0}]
+
+
+@pytest.mark.parametrize("prefetched", [0, 100])
+def test_c4_summary_distinguishes_useful_prefetch_with_equal_on_demand(prefetched):
+    summary = echo.summarize_c4_transfers_by_layer(
+        [{"per_layer": [[prefetched, 0, prefetched + 10]]}]
+    )
+    raw = {"p": prefetched, "w": 0, "m": prefetched + 10}
+    assert summary == {
+        **raw,
+        "wasted_kv_bytes": 0,
+        "wasted_kv_h2d_fraction": 0.0,
+        "on_demand_host_records": 10,
+        "per_layer": [{"c4_layer_id": 0, **raw}],
+    }
+
+
 def test_backup_gather_extends_only_the_exhausted_host_page():
     pool = torch.tensor([[-1] * 4, [6, 7, -1, -1], [4, 5, -1, -1]])
     allocated = torch.tensor([0, 2, 2])
@@ -129,6 +200,7 @@ def test_kth_score_ema():
     scores = ints([[3, 7, 6, 0], [4, 9, 7, 3], [99, 2, 9, 8]]).float()
     top = ints([[1, 2], [0, -1], [0, 2]])
     ema = torch.full((4,), float("inf"), device=device)
+    last_exact = torch.full_like(ema, float("inf"))
     args = (
         scores,
         top,
@@ -143,12 +215,23 @@ def test_kth_score_ema():
         4,
         0.5,
         2,
+        last_exact,
     )
     echo._observe[(3,)](*args)
     assert ema.tolist() == [float("inf"), float("inf"), 6, float("inf")]
+    torch.testing.assert_close(last_exact, ema)
     scores[0, 2] = 4
     echo._observe[(3,)](*args)
     assert ema[2].item() == 5
+    assert last_exact[2].item() == 4
+    scores[0, 2] = 7
+    echo._observe[(3,)](*args)
+    assert ema[2].item() == 6
+    assert last_exact.tolist() == [float("inf"), float("inf"), 7, float("inf")]
+    # Incomplete or non-finite next observations leave both predictors intact.
+    scores[0, 2] = -float("inf")
+    echo._observe[(3,)](*args)
+    assert (ema[2].item(), last_exact[2].item()) == (6, 7)
 
 
 @pytest.mark.skipif(
@@ -172,9 +255,9 @@ def test_lowest_priority_slots_across_blocks(need):
     indices = torch.full_like(slot, -1)
     plan = ints([need] + [0] * 8)
     hist = ints([0] * 256)
-    echo._histogram[(4,)](stamps, epoch, count, plan, hist, n, 256)
+    echo._histogram[(2,)](stamps, epoch, count, plan, hist, n, 256)
     echo._cutoff[(1,)](plan, hist, count)
-    echo._candidates[(4,)](stamps, epoch, indices, plan, n, 256)
+    echo._candidates[(2,)](stamps, epoch, indices, plan, n, 256)
     take = min(need, free_slots.numel())
     assert count.item() == free_slots.numel() - take
     if take:
@@ -195,20 +278,22 @@ def test_lowest_priority_slots_across_blocks(need):
 @pytest.mark.skipif(
     not (interpreter or on_gpu), reason="requires Triton interpreter or CUDA"
 )
-@pytest.mark.parametrize("available_in_window", [0, 7, 80])
+@pytest.mark.parametrize("available_in_window", [0, 7, 300])
 def test_clock_window_and_protected_spill(available_in_window):
-    # The rotating window wraps at the physical end. Force an overprotected
-    # window and check both the partial and full spill paths.
-    n, now, need, window = 3503, 100, 48, 2048
+    # The rotating window wraps and ends mid-block. Place eligible slots in
+    # the last tiles of each range so both passes must traverse multiple strides.
+    n, now, need = 5593, 100, 277
+    window = 8 * need
     epoch = ints([now]).long()
     stamps = torch.full((n,), now, dtype=torch.int64, device=device)
     rotated = (now * 2053 + torch.arange(n, device=device)) % n
-    stamps[rotated[:available_in_window]] = 1
-    stamps[rotated[window : window + need]] = 2
+    stamps[rotated[window - available_in_window : window]] = 1
+    stamps[rotated[-need:]] = 2
     plan, hist, free_count = ints([need] + [0] * 8), ints([0] * 256), ints([0])
     indices = ints([-1] * n)
-    grid = ((n + 255) // 256,)
+    grid = (2,)
     echo._histogram[grid](stamps, epoch, free_count, plan, hist, n, 256)
+    assert hist[:255].sum().item() == available_in_window
     echo._cutoff[(1,)](plan, hist, free_count)
     echo._candidates[grid](stamps, epoch, indices, plan, n, 256)
     chosen = indices[:need].long()
@@ -216,6 +301,34 @@ def test_clock_window_and_protected_spill(available_in_window):
     assert (chosen >= 0).all() and (indices[need:] == -1).all()
     assert (stamps[chosen] == 1).sum().item() == min(need, available_in_window)
     assert (stamps[chosen] == 2).sum().item() == max(0, need - available_in_window)
+
+
+@pytest.mark.skipif(
+    not (interpreter or on_gpu), reason="requires Triton interpreter or CUDA"
+)
+@pytest.mark.parametrize("blocks", [16, 32, 64])
+def test_eviction_grid_covers_large_window(blocks):
+    # Larger than 64 tiles, including a partial final tile and cutoff ties.
+    n, now, need = 18_401, 400, 8192
+    slot = torch.arange(n, device=device)
+    stamps = 1 + slot % now
+    epoch = ints([now]).long()
+    plan, hist, count = ints([need] + [0] * 8), ints([0] * 256), ints([0])
+    indices = torch.full((n,), -1, dtype=torch.int32, device=device)
+    echo._histogram[(blocks,)](stamps, epoch, count, plan, hist, n, 256)
+    echo._cutoff[(1,)](plan, hist, count)
+    echo._candidates[(blocks,)](stamps, epoch, indices, plan, n, 256)
+    ages = (now - stamps).clamp(max=254)
+    expected = ages[ages > 0]
+    torch.testing.assert_close(
+        hist[:255].long(), torch.bincount(255 - expected, minlength=255)
+    )
+    chosen = indices[:need].long()
+    assert (chosen >= 0).all() and chosen.unique().numel() == need
+    assert (indices[need:] == -1).all()
+    torch.testing.assert_close(
+        ages[chosen].sort(descending=True).values, expected.topk(need).values
+    )
 
 
 @pytest.mark.skipif(
@@ -293,11 +406,14 @@ def test_c4_maps_only_completed_groups():
     assert latest.tolist() == [-2, 2, 1, 0, -1]
 
 
-@pytest.mark.parametrize("c4", [False, True])
+@pytest.mark.parametrize(
+    ("c4", "threshold"),
+    [(False, "max_ema_last"), (True, "ema"), (True, "max_ema_last")],
+)
 @pytest.mark.skipif(
     interpreter or not on_gpu, reason="requires NVIDIA SM89+ and mapped host memory"
 )
-def test_fused_index_and_graph_recall(c4):
+def test_fused_index_and_graph_recall(c4, threshold):
     torch.manual_seed(9)
     n, k, heads, width = 16384, 16, 16, 32
     capacity = 2 * k
@@ -312,6 +428,7 @@ def test_fused_index_and_graph_recall(c4):
         src = torch.empty((2 * n, width), dtype=torch.uint8, pin_memory=True)
         dst = torch.zeros((128, width), dtype=torch.uint8, device=device)
     src.random_(0, 256)
+    device_layers = [dst, torch.zeros_like(dst)] if c4 else [dst]
     c = SimpleNamespace(
         token_to_kv_pool_allocator=SimpleNamespace(
             hisparse_attn_allocator=SimpleNamespace(reserve_tail=lambda _: 64)
@@ -324,9 +441,11 @@ def test_fused_index_and_graph_recall(c4):
         req_to_host_pool=host_map,
         num_real_reqs=ints([2]),
         mem_pool_device=SimpleNamespace(
-            kv_buffer=[dst], layer_num=1, bytes_per_page_padded=page_bytes
+            kv_buffer=device_layers,
+            layer_num=len(device_layers),
+            bytes_per_page_padded=page_bytes,
         ),
-        mem_pool_host=SimpleNamespace(kv_buffer=[src], size=2 * n),
+        mem_pool_host=SimpleNamespace(kv_buffer=[src] * len(device_layers), size=2 * n),
         item_size_bytes=584 if c4 else width,
         req_to_device_buffer=ints([[0], [1], [2]]),
         top_k_device_locs_buffer=ints([[-1] * k] * 3),
@@ -334,7 +453,10 @@ def test_fused_index_and_graph_recall(c4):
     if c4:
         # The test pool reserves a full C4 page, twice the exact working set.
         capacity, c.page_size = 64, 64
-    cache = echo.EchoCache(c, capacity, 2, 0.5, 0.001)
+    cache = echo.EchoCache(
+        c, capacity, 2, 0.5, 0.001, transfer_stats=c4, c4_threshold=threshold
+    )
+    assert (cache.last_exact is not None) == (c4 and threshold == "max_ema_last")
     assert cache.stage_width == k
     q = torch.randn((2, heads, 128), device=device).to(torch.float8_e4m3fn)
     keys = torch.randn((2 * n, 128), device=device).to(torch.float8_e4m3fn)
@@ -359,7 +481,24 @@ def test_fused_index_and_graph_recall(c4):
         return t[pg[..., None], torch.cat((value, scale), -1)]
 
     cache.latest[1:] = -1
-    cache.ema.fill_(-1e9)
+    if cache.last_exact is not None:
+        # Set the exact threshold to each row's maximum. Equality must skip
+        # even with a very low EMA, while guaranteed recall still supplies K.
+        first = cache.scores(0, q, packed, weights, lens, pages, reqs, n)
+        cache.last_exact[0, 1:] = first.amax(dim=1)
+        cache.ema.fill_(-1e9)
+        gated = cache.scores(0, q, packed, weights, lens, pages, reqs, n)
+        assert torch.equal(gated, first) and not cache.budgets.any()
+        selected = gated.topk(k).indices.int()
+        locs = cache.recall(0, reqs, lens, selected).cpu().long()
+        ids = selected.cpu().long() + torch.arange(2)[:, None] * n
+        torch.testing.assert_close(payload(dst.cpu(), locs), payload(src, ids))
+        assert cache.transfer_counts[0].sum(0).tolist() == [0, 0, 2 * k]
+        for row in (1, 2):
+            cache.release(row, host_map[row])
+        cache.latest[1:] = -1
+        cache.transfer_counts.zero_()
+    cache.kth_scores.fill_(-1e9)
     logits = cache.scores(0, q, packed, weights, lens, pages, reqs, n)
     # Independent FP32 formulation of FP8 MQA on the paged keys.
     mapped = pages.long().unsqueeze(-1) * 64 + torch.arange(64, device=device)
@@ -397,6 +536,8 @@ def test_fused_index_and_graph_recall(c4):
     torch.testing.assert_close(
         actual[:, k // 2 :], expected[:, k // 2 :].bitwise_xor(255)
     )
+    if c4:
+        assert cache.transfer_counts[0].sum(0).tolist() == [2 * k, k, 2 * k]
     src.bitwise_xor_(255)
     assert (cache.reverse >= -1).all()
     assert (cache.owner >= 0).sum().item() == 2 * k
@@ -409,12 +550,18 @@ def test_fused_index_and_graph_recall(c4):
     cache.recall(0, reqs, lens, selected)
     assert (cache.reverse >= -1).all()
     assert torch.equal(cache.priority == 0, cache.owner < 0)
-    assert cache.free_count.item() == capacity - cache.owner.ge(0).sum().item()
+    assert cache.free_count[0].item() == capacity - cache.owner[0].ge(0).sum().item()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         actual_scores = cache.scores(0, q, packed, weights, lens, pages, reqs, n)
         cache.observe(0, actual_scores, selected, lens, reqs)
         locations = cache.recall(0, reqs, lens, selected)
+
+    if c4:
+        cache.transfer_counts.zero_()
+        graph.replay()  # previously selected rows are still resident
+        p, w, m = cache.transfer_counts[0].sum(0).tolist()
+        assert m == 0 and p == w
 
     for positions in (torch.arange(k), torch.arange(n - k, n), torch.arange(k) // 2):
         selected.copy_(positions.expand(2, -1))
@@ -429,7 +576,7 @@ def test_fused_index_and_graph_recall(c4):
     # Finish row 1 and reuse its host IDs with a new payload. Row 2 stays live.
     cache.release(1, host_map[1])
     assert torch.all(cache.reverse[0, :n] == -1)
-    assert cache.ema[0, 1].isinf()
+    assert cache.kth_scores[:, 0, 1].isinf().all()
     torch.cuda.synchronize()
     src[: src.shape[0] // 2].bitwise_xor_(255)
     cache.latest[1] = -1
@@ -440,7 +587,7 @@ def test_fused_index_and_graph_recall(c4):
 
     # C4 may score row chunks before the batch-wide recall. The second chunk
     # must keep the first chunk's tickets and apply its own, shorter budget.
-    cache.ema.fill_(-1e9)
+    cache.kth_scores.fill_(-1e9)
     lengths = [n, n // 2 + 3]
     lens.copy_(ints(lengths))
     for row, length in enumerate(lengths):
@@ -467,3 +614,10 @@ def test_fused_index_and_graph_recall(c4):
         payload(dst.cpu(), locations.cpu().long()), payload(src, ids)
     )
     assert (cache.reverse >= -1).all()
+
+    if c4:
+        first_layer = cache.transfer_counts[0].clone()
+        assert not cache.transfer_counts[1].any()
+        cache.recall(1, reqs, lens, selected)
+        assert cache.transfer_counts[1].sum(0).tolist() == [0, 0, 2 * k]
+        assert torch.equal(cache.transfer_counts[0], first_layer)

@@ -39,6 +39,7 @@ from typing import (
     Callable,
     Dict,
     List,
+    Literal,
     Optional,
     Union,
 )
@@ -141,6 +142,7 @@ from sglang.srt.managers.io_struct import (
     EmbeddingReqInput,
     EndWeightUpdateReqInput,
     GenerateReqInput,
+    GetInternalStateReq,
     GetWeightsByNameReqInput,
     InitWeightsSendGroupForRemoteInstanceReqInput,
     InitWeightsUpdateGroupReqInput,
@@ -890,6 +892,24 @@ async def server_info():
             }
         )
     )
+
+
+@app.post("/echo_transfer_stats/{action}")
+@auth_level(AuthLevel.ADMIN_OPTIONAL)
+async def echo_transfer_stats(action: Literal["reset", "read"]):
+    states = await _global_state.tokenizer_manager.get_internal_state(
+        GetInternalStateReq(echo_transfer_stats=action)
+    )
+    for state in states:
+        if "error" in state:
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST, detail=state["error"]
+            )
+    if action == "reset":
+        return Response(status_code=HTTPStatus.NO_CONTENT)
+    from sglang.kernels.ops.kvcache.echo import summarize_c4_transfers_by_layer
+
+    return summarize_c4_transfers_by_layer(states)
 
 
 # example usage:

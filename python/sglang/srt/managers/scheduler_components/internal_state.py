@@ -43,6 +43,10 @@ class SchedulerInternalStateController:
     # ---------------------------------------------------------------- readback
 
     def get_internal_state(self, recv_req: GetInternalStateReq):
+        if recv_req.echo_transfer_stats is not None:
+            return GetInternalStateReqOutput(
+                internal_state=self._echo_transfer_stats(recv_req.echo_transfer_stats)
+            )
         # Resolved config (pristine server_args + post-publish overrides) so a
         # readback reflects values changed via /set_internal_state, not startup.
         state = get_context().resolved_server_args_dict()
@@ -61,6 +65,28 @@ class SchedulerInternalStateController:
         # consumes it.
         state.pop("custom_sigquit_handler", None)
         return GetInternalStateReqOutput(internal_state=msgspec_to_builtins(state))
+
+    def _echo_transfer_stats(self, action):
+        import torch
+
+        scheduler = self.scheduler
+        echo = getattr(scheduler.hisparse_coordinator, "echo", None)
+        if echo is None or echo.transfer_counts is None:
+            return {"error": "Enable echo_transfer_stats on the C4 decode server"}
+        counts = echo.transfer_counts
+        # Control runs on the schedule stream. Order both boundaries after any
+        # already-submitted decode graph, including with scheduler overlap.
+        stream = torch.cuda.current_stream(counts.device)
+        stream.wait_stream(scheduler.forward_stream)
+        if action == "reset":
+            counts.zero_()
+            stream.synchronize()
+            return {}
+        totals = counts.sum(dim=1).cpu()
+        # Count physical transfers on every GPU executing this DP batch.
+        if scheduler.dp_tp_group.world_size > 1:
+            torch.distributed.all_reduce(totals, group=scheduler.dp_tp_cpu_group)
+        return {"per_layer": totals.tolist()}
 
     def _add_topology(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler

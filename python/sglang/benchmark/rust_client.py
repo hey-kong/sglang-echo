@@ -96,6 +96,7 @@ _DIRECT_FIELDS = (
 #: Each maps to the value that means "not requested", so only a caller who
 #: actually asked for one is turned away.
 _UNSUPPORTED_OPTIONS = {
+    "echo_transfer_stats_url": None,
     "lora_name": None,
     "use_trace_timestamps": False,
     "apply_chat_template": False,

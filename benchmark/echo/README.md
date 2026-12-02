@@ -29,7 +29,7 @@
 ## 实现与测量
 
 - 每层用预分配的空闲槽栈、最近访问步数和 Host ↔ GPU 双向映射管理共享池。精确 Top-k 先保护整个 batch 的命中槽，将不同的缺失 Host ID 压紧写入召回清单。全命中或空槽充足时跳过驻留槽扫描。需要淘汰时，在轮转窗口内按最近访问时间分桶，优先淘汰最久未命中的槽。窗口大小为池大小与 `max(2048, 8 × 所需淘汰数)` 的较小值。窗口内可淘汰项不足时从其余未受保护的槽补齐。请求结束时逐层归还驻留槽。
-- 每个执行 Indexer 的层按请求保存第 k 大分数的 EMA。首次拿到完整的 k 个有效分数后初始化。分数严格大于预测值的缺失项可进入临时 GPU 缓冲，每行实际预取量最多为 `min(index_topk, floor(有效索引长度 × echo_prefetch_fraction))`。精确 Top-k 完成后，从暂存区或 Host 补齐必要 KV，丢弃未入选的预测。阈值偏低会增加传输，错误候选不会挤出共享池中原有的 KV。
+- 每个执行 Indexer 的层按请求保存第 k 大分数的 EMA。首次拿到完整的 k 个有效分数后初始化。DeepSeek-V4 C4 默认同时保存最近一次有效的精确第 k 大分数，下一步用它与 EMA 的较大值作为阈值。GLM 继续使用 EMA。分数严格大于阈值的缺失项可进入临时 GPU 缓冲，每行实际预取量最多为 `min(index_topk, floor(有效索引长度 × echo_prefetch_fraction))`。精确 Top-k 完成后，从暂存区或 Host 补齐必要 KV，丢弃未入选的预测。阈值偏低会增加传输，错误候选不会挤出共享池中原有的 KV。
 - 融合 CUDA kernel 里，SM90 及以上的加载 warp 以一维 TMA 和事务屏障装入两级 K 缓冲，SM89 使用 `cp.async`。计算 warp 用 FP8 Tensor Core MMA 打分，预取 warp 消费四级分数缓冲，通过映射的 pinned host memory 取回候选 KV。长行由多个 CTA 协作打分；每个预取 warp 对同一分数块内的候选并行判定缺失，并批量申请预算。设置预取比例为 0 时，服务使用模型原生 paged Indexer，跳过 EMA 更新，继续使用共享池和精确召回。该组和非零预取组的差异也包括打分内核；GPU 单测另外在同一自定义打分核内对比开关预取的分数。自定义 Indexer 与论文版 DeepGEMM 的调度和浮点归约顺序有差异，与原生模型比精度时需核对接近并列的 Top-k 分数。
 - GLM 的 IndexShare 层复用模型传来的精确索引，在本层的 KV 池中完成召回。DeepSeek-V4 仅对 C4 KV 工作集执行上述流程，沿用 HiSparse 的独立 Indexer K、SWA 和 C128 路径。
 
@@ -45,7 +45,33 @@ python -m pytest -q test/manual/kernels/test_echo_cache.py
 
 运行模型基准时，两种 ECHO 配置使用相同的请求、采样方式和并发，比较输出 token、逐步延迟和吞吐。对应论文图 18，分别记录不同上下文长度、batch size 和命中率下的 Indexer 时间、Guaranteed Recall 时间，以及两者的总时间。选择压缩后仍超过 Top-k 的上下文，并包括请求交错结束和槽位复用的批次。用 Nsight Systems 检查 Decode 图中的 indexer、recall 和 attention 顺序，用设备计数器或 profiler 确认带宽和时间。离线编译和 CPU 元数据测试无法给出端到端性能或精度结论。
 
+### 淘汰 kernel 的 grid 对比
+
+共享池初始化时，`_histogram` 和 `_candidates` 的 grid 均固定为 `min(32, ceil(池大小 / 256))` 个 block。CUDA Graph 重放时，各 block 按 grid 步长遍历当步的淘汰窗口。全命中或空槽足够时直接退出。窗口内可淘汰项不足时，候选选择再按同样的步长遍历窗口以外的槽。
+
+以下单卡微基准使用 136,448 槽和 21 层。它对比每个 kernel 使用 16、32、64 和 533 个 block。533 是同一份内核代码按整个池大小发射的对照。32 是待真机验证的默认值。
+
+```bash
+env -u TRITON_INTERPRET python benchmark/echo/bench_eviction_grid.py --repeats 50
+```
+
+每种 grid 捕获一次 CUDA Graph，然后分别以 0、64 和 32,768 个待淘汰槽重放，覆盖全命中、2,048 槽窗口和全池窗口。脚本报告三道元数据操作（直方图、淘汰分界和候选选择）合计的每层耗时，单位为微秒，取多次重放的中位数。计数器复位在计时区间之外。端到端吞吐使用下节的 P/D 验收。
+
 ### DeepSeek-V4-Flash-0731 吞吐验收
+
+要同时测 C4 KV 搬运量，在 D 端的 `--hisparse-config` 中加入 `"echo_transfer_stats": true`。给 Python `bench_serving` 命令追加 `--echo-transfer-stats-url http://127.0.0.1:32072`，地址指向本次负载独占的 Decode 实例。客户端在预热后、计时前清零，在计时结束后读取一次。结果打印到终端并写入结果 JSONL 的 `echo_transfer_stats` 字段。自定义压测程序也可在相同边界分别 POST 到 D 端的 `/echo_transfer_stats/reset` 和 `/echo_transfer_stats/read`。
+
+GPU 按 C4 层用 64 位整数累计实际预取条数 P、清理掉的预取条数 W、精确 Top-k 的唯一缺失条数 M。`echo_transfer_stats.per_layer` 中每项包含 `c4_layer_id`、`p`、`w` 和 `m`，按 C4 缓存池从 0 开始的 `compress_layer_id` 排列，零搬运的层也会列出。各 GPU 对应层的物理传输相加，TP 多个 rank 分别搬运同一条 KV 时，各计一笔。顶层 `p`、`w`、`m` 分别是各层计数之和，并用于计算以下三项。
+
+| 字段 | 定义 |
+| --- | --- |
+| `wasted_kv_bytes` | 584 × W 字节，含 C4 value 和 scale |
+| `wasted_kv_h2d_fraction` | W / (M + W)，总搬运为零时返回 0 |
+| `on_demand_host_records` | M − (P − W)，精确召回中仍需从 Host 读取的条数 |
+
+预热后若 `/reset` 失败，本轮在发送正式请求前停止。计时结束后若 `/read` 超时、返回 HTTP 错误或响应无法解析，客户端仍将完成请求数、耗时和 TPS 写入同一条 JSONL 记录，并在 `echo_transfer_stats_error` 中记录错误的 `type` 和 `message`。读取统计的等待时间不计入 TPS。
+
+用同一版本做 C4 阈值对照时，在两次 D 端启动参数中分别设置 `"echo_c4_threshold": "ema"` 和 `"echo_c4_threshold": "max_ema_last"`（默认）。两组均启用统计，保持预取预算、池容量和请求相同。先比较无效预取占比，再比较按需补回条数和输出 TPS。分数阈值快速回落时，较高的门槛可能削减有用预取。
 
 用同一 P/D 集群、TP=4、prompt、采样参数和计时方式分别跑原生和 ECHO。D 端保留原配置：`top_k=512`、`device_buffer_size=1536`、`host_to_device_ratio=10` 和 `swap_in_block_size=960`。仅 ECHO 组再设置 `echo_pool_size=136448`、`echo_alpha=0.5` 和 `echo_prefetch_fraction=0.01`。两组沿用相同的 Decode 并发上限。每组预热，并为每次运行指定独立的 `bench_serving --output-file`。记录每组的峰值 running 和 retract，以及实际生成的 token 数。
 

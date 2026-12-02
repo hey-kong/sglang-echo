@@ -6,6 +6,7 @@
 
 #include <cuda/atomic>
 #include <cuda/ptx>
+#include <tvm/ffi/optional.h>
 
 #include <cmath>
 #include <cuda_pipeline.h>
@@ -255,6 +256,7 @@ __global__ void indexer(
     IndexVector reqs,
     IndexVector lens,
     const float* ema,
+    const float* last_exact,
     int* budgets,
     double fraction,
     float* out,
@@ -292,6 +294,9 @@ __global__ void indexer(
       limit = min(p.stage_width, int(double(len) * fraction));
       newest = p.latest[req];
       threshold = ema[req];
+      if constexpr (C4) {
+        if (last_exact != nullptr) threshold = fmaxf(threshold, last_exact[req]);
+      }
     }
   }
   for (int n = 0, pos = blockIdx.x * T; pos < len; ++n, pos += gridDim.x * T) {
@@ -392,6 +397,7 @@ void launch_indexer(
     View reqs,
     View lens,
     View ema,
+    tvm::ffi::Optional<View> last_exact,
     View budgets,
     double fraction,
     View out,
@@ -452,6 +458,7 @@ void launch_indexer(
       indices(reqs),
       indices(lens),
       ptr<float>(ema),
+      last_exact.has_value() ? ptr<float>(last_exact.value()) : nullptr,
       ptr<int>(budgets),
       fraction,
       ptr<float>(out),

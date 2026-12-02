@@ -1547,6 +1547,13 @@ async def benchmark(
             if profile_output.success:
                 print("Profiler started")
 
+    echo_stats_url = getattr(args, "echo_transfer_stats_url", None)
+    if echo_stats_url:
+        echo_stats_url = echo_stats_url.rstrip("/") + "/echo_transfer_stats"
+        response = requests.post(
+            f"{echo_stats_url}/reset", headers=get_auth_headers(), timeout=60
+        )
+        response.raise_for_status()
     # Run all requests
     benchmark_start_time = time.perf_counter()
     tasks: List[asyncio.Task] = []
@@ -1907,6 +1914,37 @@ async def benchmark(
             "max_concurrent_requests": metrics.max_concurrent_requests,
         }
 
+        if echo_stats_url:
+            try:
+                response = requests.post(
+                    f"{echo_stats_url}/read", headers=get_auth_headers(), timeout=60
+                )
+                response.raise_for_status()
+                stats = response.json()
+                if not isinstance(stats, dict):
+                    raise ValueError("Expected a JSON object in C4 /read response")
+                required = {
+                    "p",
+                    "w",
+                    "m",
+                    "per_layer",
+                    "wasted_kv_bytes",
+                    "wasted_kv_h2d_fraction",
+                    "on_demand_host_records",
+                }
+                if missing := required.difference(stats):
+                    raise ValueError(
+                        f"Missing fields in C4 /read response: {', '.join(sorted(missing))}"
+                    )
+            except (requests.RequestException, ValueError) as exc:
+                result["echo_transfer_stats_error"] = {
+                    "type": type(exc).__name__,
+                    "message": str(exc),
+                }
+                print(f"ECHO C4 statistics unavailable: {exc}", file=sys.stderr)
+            else:
+                result["echo_transfer_stats"] = stats
+                print("ECHO C4 transfers", json.dumps(stats))
         if goodput:
             result.update(msgspec.structs.asdict(goodput))
 
@@ -2670,6 +2708,10 @@ def cli_main():
         help="Benchmark PD disaggregation server",
     )
 
+    parser.add_argument(
+        "--echo-transfer-stats-url",
+        help="C4 decode server base URL. Reset transfer counters after warmup and read them after timing.",
+    )
     # Create a mutually exclusive group for profiling URLs
     # In PD separated mode, prefill and decode workers must be profiled separately
     profile_url_group = parser.add_mutually_exclusive_group()

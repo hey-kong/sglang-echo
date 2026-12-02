@@ -7,6 +7,32 @@ import triton
 import triton.language as tl
 
 
+def summarize_c4_transfers(workers):
+    # Sum counts before taking the ratio; DP workers can see different loads.
+    p = sum(worker["p"] for worker in workers)
+    w = sum(worker["w"] for worker in workers)
+    m = sum(worker["m"] for worker in workers)
+    return {
+        "p": p,
+        "w": w,
+        "m": m,
+        "wasted_kv_bytes": 584 * w,
+        "wasted_kv_h2d_fraction": w / (m + w) if m + w else 0.0,
+        "on_demand_host_records": m - (p - w),
+    }
+
+
+def summarize_c4_transfers_by_layer(workers):
+    """Combine each worker's TP-reduced [C4 layer, (P, W, M)] counts."""
+    per_layer = []
+    for layer, contributions in enumerate(
+        zip(*(worker["per_layer"] for worker in workers), strict=True)
+    ):
+        p, w, m = (sum(column) for column in zip(*contributions, strict=True))
+        per_layer.append({"c4_layer_id": layer, "p": p, "w": w, "m": m})
+    return {**summarize_c4_transfers(per_layer), "per_layer": per_layer}
+
+
 @triton.jit
 def _begin_step(epoch, plan, hist):
     # All layers share the plan/histogram on the ordered forward stream.
@@ -17,11 +43,11 @@ def _begin_step(epoch, plan, hist):
 
 
 @triton.jit
-def _bucket(priority, epoch, slot, live):
+def _bucket(priority, now, slot, live):
     # Lazy equivalent of decrementing each resident's priority every step.
     # Bucket 255 excludes current hits, free slots and padding from eviction.
     last = tl.load(priority + slot, live, other=0)
-    age = tl.minimum(tl.load(epoch) - last, 254).to(tl.int32)
+    age = tl.minimum(now - last, 254).to(tl.int32)
     return tl.where((last == 0) | (age == 0), 255, 255 - age)
 
 
@@ -31,8 +57,8 @@ def _window_size(victims, capacity: tl.constexpr):
 
 
 @triton.jit
-def _rotated_slots(epoch, offset, capacity: tl.constexpr):
-    start = ((tl.load(epoch) * 2053) % capacity).to(tl.int32)
+def _rotated_slots(now, offset, capacity: tl.constexpr):
+    start = ((now * 2053) % capacity).to(tl.int32)
     slot = start + offset
     return tl.where(slot >= capacity, slot - capacity, slot)
 
@@ -42,19 +68,28 @@ def _histogram(
     priority, epoch, free_count, plan, hist, capacity: tl.constexpr, BLOCK: tl.constexpr
 ):
     victims = tl.load(plan) - tl.load(free_count)
-    base = tl.program_id(0) * BLOCK
+    first = tl.program_id(0) * BLOCK
+    stride = tl.num_programs(0) * BLOCK
     window = _window_size(victims, capacity)
-    if (victims > 0) & (base < window):
-        offset = base + tl.arange(0, BLOCK)
-        slot = _rotated_slots(epoch, offset, capacity)
-        counts = tl.histogram(_bucket(priority, epoch, slot, offset < window), 256)
+    if (victims > 0) & (first < window):
+        now = tl.load(epoch)
+        counts = tl.full((256,), 0, tl.int32)
+        base = first
+        while base < window:
+            offset = base + tl.arange(0, BLOCK)
+            slot = _rotated_slots(now, offset, capacity)
+            counts += tl.histogram(_bucket(priority, now, slot, offset < window), 256)
+            base += stride
         tl.atomic_add(hist + tl.arange(0, 256), counts, counts > 0, sem="relaxed")
 
 
 @triton.jit
-def _cutoff(plan, hist, free_count):
+def _cutoff(plan, hist, free_count, counters=None):
     need = tl.load(plan)
     if need > 0:
+        if counters is not None:
+            # One program per layer/step, including when prefetch is disabled.
+            tl.store(counters + 2, tl.load(counters + 2) + need)
         available = tl.load(free_count)
         take = tl.minimum(need, available)
         tl.store(free_count, available - take)
@@ -88,30 +123,38 @@ def _candidates(
 ):
     victims = tl.load(plan) - tl.load(plan + 5)
     if victims > 0:
-        base = tl.program_id(0) * BLOCK
-        offset = base + tl.arange(0, BLOCK)
+        now = tl.load(epoch)
+        first = tl.program_id(0) * BLOCK
+        stride = tl.num_programs(0) * BLOCK
         window = _window_size(victims, capacity)
         sampled = tl.load(plan + 7)
-        if base < window:
-            slot = _rotated_slots(epoch, offset, capacity)
-            bucket = _bucket(priority, epoch, slot, offset < window)
-            cutoff = tl.load(plan + 1)
+        cutoff = tl.load(plan + 1)
+        below = tl.load(plan + 2)
+        base = first
+        while base < window:
+            offset = base + tl.arange(0, BLOCK)
+            slot = _rotated_slots(now, offset, capacity)
+            bucket = _bucket(priority, now, slot, offset < window)
             _emit_victims(bucket < cutoff, slot, indices, plan + 3, 0, sampled)
             _emit_victims(
                 (bucket == cutoff) & (bucket < 255),
                 slot,
                 indices,
                 plan + 4,
-                tl.load(plan + 2),
+                below,
                 sampled,
             )
+            base += stride
         # If every usable slot in the window is exhausted, cover its disjoint
         # complement. Even an adversarial pattern of protected hits must fit.
-        if (sampled < victims) & (base + BLOCK > window):
-            slot = _rotated_slots(epoch, offset, capacity)
-            live = (offset >= window) & (offset < capacity)
-            bucket = _bucket(priority, epoch, slot, live)
-            _emit_victims(bucket < 255, slot, indices, plan + 8, sampled, victims)
+        if sampled < victims:
+            base = window + first
+            while base < capacity:
+                offset = base + tl.arange(0, BLOCK)
+                slot = _rotated_slots(now, offset, capacity)
+                bucket = _bucket(priority, now, slot, offset < capacity)
+                _emit_victims(bucket < 255, slot, indices, plan + 8, sampled, victims)
+                base += stride
 
 
 @triton.jit
@@ -246,7 +289,7 @@ def _map_c4_write(
 
 @triton.jit
 def _discard_prefetch(
-    host_ids, budgets, reverse, WIDTH: tl.constexpr, BLOCK: tl.constexpr
+    host_ids, budgets, reverse, WIDTH: tl.constexpr, BLOCK: tl.constexpr, counters=None
 ):
     row = tl.program_id(1)
     start = tl.program_id(0) * BLOCK
@@ -257,7 +300,15 @@ def _discard_prefetch(
         host = tl.load(host_ids + stage, col < used, other=-1)
         slot = tl.load(reverse + host, host >= 0, other=-1)
         # A guaranteed recall has already promoted the selected predictions.
-        tl.store(reverse + host, -1, (host >= 0) & (slot == -3 - stage))
+        discard = (host >= 0) & (slot == -3 - stage)
+        tl.store(reverse + host, -1, discard)
+        if counters is not None:
+            row_counts = counters + row * 3
+            if start == 0:
+                tl.store(row_counts, tl.load(row_counts) + used)
+            wasted = tl.sum(discard.to(tl.int32), 0)
+            if wasted > 0:
+                tl.atomic_add(row_counts + 1, wasted.to(tl.int64), sem="relaxed")
 
 
 @triton.jit
@@ -275,6 +326,7 @@ def _observe(
     WIDTH: tl.constexpr,
     ALPHA: tl.constexpr,
     BLOCK: tl.constexpr,
+    last_exact=None,
 ):
     row = tl.program_id(0)
     req = tl.load(reqs + row)
@@ -286,19 +338,29 @@ def _observe(
     kth = tl.min(values, 0)
     prior = tl.load(ema + req)
     update = tl.where(prior == float("inf"), kth, ALPHA * prior + (1.0 - ALPHA) * kth)
-    tl.store(
-        ema + req,
-        update,
+    valid_kth = (
         (req > 0)
         & (row + offset < tl.load(real))
         & (tl.sum(valid.to(tl.int32), 0) == K)
         & (kth < float("inf"))
-        & (kth > -float("inf")),
+        & (kth > -float("inf"))
     )
+    tl.store(ema + req, update, valid_kth)
+    if last_exact is not None:
+        tl.store(last_exact + req, kth, valid_kth)
 
 
 class EchoCache:
-    def __init__(self, coordinator, capacity, max_batch, alpha, fraction):
+    def __init__(
+        self,
+        coordinator,
+        capacity,
+        max_batch,
+        alpha,
+        fraction,
+        transfer_stats=False,
+        c4_threshold="max_ema_last",
+    ):
         from sglang.kernels.jit.utils import load_jit
 
         c = coordinator
@@ -327,10 +389,23 @@ class EchoCache:
             raise ValueError(
                 "ECHO C4 requires the V4 64-slot page with 576 value and 8 scale bytes per token"
             )
+        if transfer_stats and not c.is_dsv4_hisparse:
+            raise ValueError("echo_transfer_stats requires the DeepSeek-V4 C4 cache")
+        if c4_threshold not in ("ema", "max_ema_last"):
+            raise ValueError("echo_c4_threshold must be 'ema' or 'max_ema_last'")
         self.first = allocator.reserve_tail(capacity)
         self.capacity, self.alpha, self.fraction = capacity, alpha, fraction
+        # Both passes are captured once. Only their device-side loop bounds
+        # depend on the misses at replay time.
+        self.eviction_grid = (min(32, triton.cdiv(capacity, 256)),)
         self.c = c
         layers = c.mem_pool_device.layer_num
+        # Within each layer, P and W are sharded by batch row. Row zero holds M.
+        self.transfer_counts = (
+            torch.zeros((layers, max_batch, 3), dtype=torch.int64, device=c.device)
+            if transfer_stats
+            else None
+        )
         slots = c.req_to_host_pool.shape[0]
         opt = {"dtype": torch.int32, "device": c.device}
         self.owner = torch.full((layers, capacity), -1, **opt)
@@ -367,9 +442,19 @@ class EchoCache:
             stage_bytes = stage_slots * c.item_size_bytes
         self.stage_kv = torch.empty(stage_bytes, dtype=torch.uint8, device=c.device)
         self.prefetch_enabled = fraction > 0
-        self.ema = torch.full(
-            (layers, slots), float("inf"), device=c.device, dtype=torch.float32
+        keep_last = (
+            c.is_dsv4_hisparse
+            and self.prefetch_enabled
+            and c4_threshold == "max_ema_last"
         )
+        self.kth_scores = torch.full(
+            (2 if keep_last else 1, layers, slots),
+            float("inf"),
+            device=c.device,
+            dtype=torch.float32,
+        )
+        self.ema = self.kth_scores[0]
+        self.last_exact = self.kth_scores[1] if keep_last else None
         layout = "true" if c.is_dsv4_hisparse else "false"
         self.module = load_jit(
             "echo_cache",
@@ -441,6 +526,7 @@ class EchoCache:
             reqs,
             lens,
             self.ema[layer],
+            self.last_exact[layer] if self.last_exact is not None else None,
             self.budgets,
             self.fraction,
             logits,
@@ -466,6 +552,7 @@ class EchoCache:
                 logits.shape[1],
                 self.alpha,
                 triton.next_power_of_2(k),
+                self.last_exact[layer] if self.last_exact is not None else None,
             )
 
     def recall(self, layer, reqs, lens, top):
@@ -514,12 +601,14 @@ class EchoCache:
             k,
             128,
         )
-        blocks = (triton.cdiv(self.capacity, 256),)
-        _histogram[blocks](
+        _histogram[self.eviction_grid](
             priority, epoch, free_count, self.plan, self.hist, self.capacity, 256
         )
-        _cutoff[(1,)](self.plan, self.hist, free_count)
-        _candidates[blocks](
+        counters = (
+            self.transfer_counts[layer] if self.transfer_counts is not None else None
+        )
+        _cutoff[(1,)](self.plan, self.hist, free_count, counters)
+        _candidates[self.eviction_grid](
             priority, epoch, self.indices, self.plan, self.capacity, 256
         )
         self.module.recall(
@@ -534,6 +623,7 @@ class EchoCache:
                 self.reverse[layer],
                 self.stage_width,
                 128,
+                counters,
             )
             self.budgets.zero_()
         _resolve[grid](
@@ -586,4 +676,4 @@ class EchoCache:
                 256,
             )
         self.latest[req] = -2
-        self.ema[:, req] = float("inf")
+        self.kth_scores[..., req] = float("inf")
