@@ -133,7 +133,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
 )
-from sglang.srt.utils import ceil_align, get_num_new_pages, is_npu
+from sglang.srt.utils import ceil_align, ceil_div, get_num_new_pages, is_npu
 from sglang.srt.utils.common import async_h2d
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -148,6 +148,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
 
 CLIP_MAX_NEW_TOKEN = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+_ECHO_FULL_HEADROOM_PERCENT = 5
 
 
 def _bootstrap_addr(req: Req) -> str:
@@ -530,6 +531,30 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             swa_tokens,
             full_budget_tokens=full_allocatable_tokens,
             swa_budget_tokens=swa_allocatable_tokens,
+        )
+
+    def _echo_full_watermark_blocks(
+        self, required_alloc_tokens: int, num_device_preallocated: int
+    ) -> bool:
+        logical = self.token_to_kv_pool_allocator.logical_attn_allocator
+        # The wrapper's availability can be capped by physical HiSparse slots.
+        full_available = (
+            logical.full_available_size()
+            if hasattr(logical, "full_available_size")
+            else logical.available_size()
+        )
+        headroom = ceil_align(
+            ceil_div(logical.size_full * _ECHO_FULL_HEADROOM_PERCENT, 100),
+            logical.page_size,
+        )
+        if full_available - required_alloc_tokens >= headroom:
+            return False
+
+        # Let the first device request make progress even if it uses the reserve.
+        # A just-prebuilt batch can be between the waiting and running queues.
+        last_batch = self.scheduler.last_batch
+        return self._active_req_count(num_device_preallocated) > 0 or bool(
+            last_batch and last_batch.forward_mode.is_prebuilt() and last_batch.reqs
         )
 
     def _reclaim_swa_tail_capacity(
@@ -1416,8 +1441,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # waiting_queue reqs already have device buffers (allocated in admit_request_direct),
         # only transfer_queue reqs are pending device buffer allocation.
         hisparse_req_budget = float("inf")
+        echo_enabled = False
         if self.scheduler.enable_hisparse:
             coordinator = self.scheduler.hisparse_coordinator
+            echo_enabled = getattr(coordinator, "echo", None) is not None
             per_req_device_tokens = (
                 coordinator.padded_buffer_size + coordinator.spec_swap.scratch_capacity
             )
@@ -1573,6 +1600,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 swa_required_for_admission,
                 full_allocatable_tokens=full_allocatable_tokens,
                 swa_allocatable_tokens=swa_allocatable_tokens,
+            ) or (
+                echo_enabled
+                and not decode_req.is_rebootstrap
+                and self._echo_full_watermark_blocks(
+                    required_alloc_tokens, num_device_preallocated
+                )
             ):
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                     self.tree_cache.unlock(decode_req.req.lock)

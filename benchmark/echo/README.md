@@ -75,6 +75,8 @@ GPU 按 C4 层用 64 位整数累计实际预取条数 P、清理掉的预取条
 
 用同一 P/D 集群、TP=4、prompt、采样参数和计时方式分别跑原生和 ECHO。D 端保留原配置：`top_k=512`、`device_buffer_size=1536`、`host_to_device_ratio=10` 和 `swap_in_block_size=960`。仅 ECHO 组再设置 `echo_pool_size=136448`、`echo_alpha=0.5` 和 `echo_prefetch_fraction=0.01`。两组沿用相同的 Decode 并发上限。每组预热，并为每次运行指定独立的 `bench_serving --output-file`。记录每组的峰值 running 和 retract，以及实际生成的 token 数。
 
+ECHO 的 D 端对新请求预分配使用 95% 的逻辑 FULL 池准入水位。设备上已有请求时，接纳队首后须至少剩余 5% 的 FULL 槽（向上按逻辑页取整）。设备空闲时首个请求沿用原容量检查。已准入请求可继续生成并使用这部分余量，原有的 512-token 预留独立计算。
+
 | 负载 | 并发 / 请求数 | 每请求输入 / 输出 token | 输入 token 总数 | 输出 token 总数 | 此部署已报告的原生输出 tok/s |
 | --- | --- | --- | --- | --- | --- |
 | 32K/8K | 256 / 256 | 32,768 / 8,192 | 8,388,608 | 2,097,152 | 2827.26 |

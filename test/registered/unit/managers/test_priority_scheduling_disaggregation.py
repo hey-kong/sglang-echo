@@ -545,6 +545,34 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         queue.scheduler = scheduler
         return queue
 
+    def _new_hisparse_queue(self, reqs, available, pending=0):
+        queue = self._new_queue(reqs)
+        queue.scheduler.enable_priority_scheduling = False
+        queue.scheduler.enable_hisparse = True
+        queue.scheduler.enable_decode_hicache = False
+        queue.scheduler.hisparse_coordinator = SimpleNamespace(
+            echo=None,
+            padded_buffer_size=4160,
+            spec_swap=SimpleNamespace(scratch_capacity=1024),
+        )
+        queue.token_to_kv_pool_allocator.logical_attn_allocator = SimpleNamespace(
+            available_size=lambda: 32768
+        )
+        queue.token_to_kv_pool_allocator.hisparse_attn_allocator = SimpleNamespace(
+            available_size=lambda: available
+        )
+        queue.token_to_kv_pool_allocator.page_size = 64
+        queue.token_to_kv_pool_allocator.hisparse_page_size = 64
+        queue.token_to_kv_pool.page_size = 64
+        queue.draft_token_to_kv_pool = None
+        queue.transfer_queue.queue = [
+            SimpleNamespace(host_staged=False) for _ in range(pending)
+        ]
+        queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
+        queue._uses_swa_reservation = MagicMock(return_value=False)
+        queue._send_kv_metadata = MagicMock()
+        return queue
+
     def test_hisparse_prealloc_reserves_scratch_for_pending_transfers(self):
         """Pending PD requests consume a full buffer and scratch, not just a buffer."""
         for available, pending, admitted in (
@@ -555,35 +583,149 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         ):
             with self.subTest(available=available, pending=pending):
                 reqs = [self._new_decode_req(f"hisparse-{i}", i) for i in range(3)]
-                queue = self._new_queue(reqs)
-                queue.scheduler.enable_priority_scheduling = False
-                queue.scheduler.enable_hisparse = True
-                queue.scheduler.enable_decode_hicache = False
-                queue.scheduler.hisparse_coordinator = SimpleNamespace(
-                    padded_buffer_size=4160,
-                    spec_swap=SimpleNamespace(scratch_capacity=1024),
-                )
-                queue.token_to_kv_pool_allocator.logical_attn_allocator = (
-                    SimpleNamespace(available_size=lambda: 32768)
-                )
-                queue.token_to_kv_pool_allocator.hisparse_attn_allocator = (
-                    SimpleNamespace(available_size=lambda: available)
-                )
-                queue.token_to_kv_pool_allocator.page_size = 64
-                queue.token_to_kv_pool.page_size = 64
-                queue.draft_token_to_kv_pool = None
-                queue.transfer_queue.queue = [
-                    SimpleNamespace(host_staged=False) for _ in range(pending)
-                ]
-                queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
-                queue._uses_swa_reservation = MagicMock(return_value=False)
-                queue._send_kv_metadata = MagicMock()
+                queue = self._new_hisparse_queue(reqs, available, pending)
 
                 preallocated, failed = queue.pop_preallocated()
 
                 self.assertEqual(failed, [])
                 self.assertEqual(preallocated, reqs[:admitted])
                 self.assertEqual(queue.queue, reqs[admitted:])
+
+    def test_echo_full_watermark_same_poll_and_retry(self):
+        reqs = [self._new_decode_req(str(i), i) for i in range(3)]
+        for req, length in zip(reqs, (1919, 62465, 1)):
+            req.req.origin_input_ids = range(length)
+        queue = self._new_hisparse_queue(reqs, available=65536)
+        queue.scheduler.hisparse_coordinator.echo = object()
+        queue.num_reserved_decode_tokens = 512
+        free = 65536
+        logical = SimpleNamespace(
+            size_full=free, page_size=64, available_size=lambda: free
+        )
+        queue.token_to_kv_pool_allocator.logical_attn_allocator = logical
+
+        def allocate(req, indices, prefix, total_prefix):
+            nonlocal free
+            fill = len(req.origin_input_ids)
+            free -= queue._required_alloc_tokens(fill_len=fill, prefix_len=prefix)
+            return torch.arange(fill)
+
+        queue._pre_alloc.side_effect = allocate
+        # The large head fits the 512-token budgets but crosses the watermark.
+        self.assertEqual(queue.pop_preallocated(), (reqs[:1], []))
+        self.assertEqual(queue.queue, reqs[1:])
+        queue.transfer_queue.queue = reqs[:1]
+        self.assertEqual(queue.pop_preallocated(), ([], []))
+        self.assertEqual(queue._send_kv_metadata.call_count, 1)
+
+        # After the transfer and decode finish, the large head can run alone.
+        queue.transfer_queue.queue.clear()
+        free = logical.size_full
+        self.assertEqual(queue.pop_preallocated(), (reqs[1:2], []))
+        self.assertEqual(free, 3008)
+        self.assertEqual(queue.queue, reqs[2:])
+
+    def test_echo_full_watermark_uses_raw_full_pages(self):
+        req = self._new_decode_req("head", 0)
+        req.req.origin_input_ids = range(1024)
+        for echo, owner, free, admitted in (
+            (True, "running", 4352, True),  # Exactly 3328 slots left.
+            (True, "running", 4288, False),
+            (True, "waiting", 4288, False),
+            (True, "prebuilt", 4288, False),
+            (True, "host", 4288, True),  # No device request yet.
+            (True, "host", 1024, False),  # Original 512-token reserve still applies.
+            (False, "running", 4288, True),
+        ):
+            with self.subTest(echo=echo, owner=owner, free=free):
+                queue = self._new_hisparse_queue([req], available=65536)
+                queue.num_reserved_decode_tokens = 512
+                queue.scheduler.hisparse_coordinator.echo = object() if echo else None
+                queue.token_to_kv_pool_allocator.logical_attn_allocator = (
+                    SimpleNamespace(
+                        size_full=65536,
+                        page_size=64,
+                        full_available_size=MagicMock(return_value=free),
+                        available_size=MagicMock(return_value=min(free, 2048)),
+                    )
+                )
+                existing = self._new_decode_req("existing", 1)
+                if owner == "running":
+                    queue.scheduler.running_batch.reqs = [existing.req]
+                elif owner == "waiting":
+                    queue.scheduler.waiting_queue = [existing.req]
+                elif owner == "prebuilt":
+                    queue.scheduler.last_batch = SimpleNamespace(
+                        reqs=[existing.req],
+                        forward_mode=SimpleNamespace(is_prebuilt=lambda: True),
+                    )
+                else:
+                    existing.host_staged = True
+                    queue.transfer_queue.queue = [existing]
+                self.assertEqual(
+                    queue.pop_preallocated(), ([req] if admitted else [], [])
+                )
+                self.assertEqual(queue.queue, [] if admitted else [req])
+
+    def test_echo_rebootstrap_uses_original_admission_budget(self):
+        recovering = self._new_decode_req("recovering", 0)
+        recovering.is_rebootstrap = True
+        recovering.req.pd_rebootstrap_in_progress = True
+        recovering.req.origin_input_ids = range(960)
+        recovering.req.output_ids = list(range(64))
+        fresh = self._new_decode_req("fresh", 1)
+        fresh.req.origin_input_ids = range(1024)
+        queue = self._new_hisparse_queue(
+            [recovering, fresh], available=65536, pending=1
+        )
+        queue.scheduler.hisparse_coordinator.echo = object()
+        queue.num_reserved_decode_tokens = 512
+        logical = SimpleNamespace(
+            size_full=65536, page_size=64, available_size=MagicMock(return_value=1984)
+        )
+        queue.token_to_kv_pool_allocator.logical_attn_allocator = logical
+
+        # 1024 input slots plus two 512-token reservations need 2048 free.
+        self.assertEqual(queue.pop_preallocated(), ([], []))
+        self.assertEqual(queue.queue, [recovering, fresh])
+        # 4288 - 1024 leaves less than the 3328-slot watermark.
+        logical.available_size.return_value = 4288
+        self.assertEqual(queue.pop_preallocated(), ([recovering], []))
+        self.assertEqual(queue.queue, [fresh])
+
+    def test_echo_full_watermark_prices_prefix_and_unlocks_on_deferral(self):
+        req = self._new_decode_req("head", 0)
+        req.req.origin_input_ids = range(1153)
+        queue = self._new_hisparse_queue([req], available=65536, pending=1)
+        queue.scheduler.hisparse_coordinator.echo = object()
+        queue.token_to_kv_pool_allocator.logical_attn_allocator = SimpleNamespace(
+            size_full=65536, page_size=64, available_size=lambda: 4352
+        )
+
+        def match(prefix):
+            req.req.lock = object()
+            return SimpleNamespace(
+                prefix_indices=torch.arange(prefix),
+                l1_prefix_len=prefix,
+                decode_prefix_len=prefix,
+                restore_token_count=0,
+            )
+
+        config = SimpleNamespace(
+            disaggregation_decode_host_receive_threshold=1,
+            disaggregation_decode_enable_radix_cache=True,
+        )
+        with patch("sglang.srt.disaggregation.decode.get_disagg", return_value=config):
+            # 19 pages in the prompt. A 2-page hit still requires 17 new pages.
+            queue._match_prefix_and_lock = MagicMock(return_value=match(128))
+            lock = req.req.lock
+            self.assertEqual(queue.pop_preallocated(), ([], []))
+            queue.tree_cache.unlock.assert_called_once_with(lock)
+            self.assertIsNone(req.req.lock)
+            queue._pre_alloc.assert_not_called()
+            # A 3-page hit leaves exactly the 52-page reserve.
+            queue._match_prefix_and_lock.return_value = match(192)
+            self.assertEqual(queue.pop_preallocated(), ([req], []))
 
     def test_prealloc_lora_slots_cover_inflight_microbatches_and_queues(self):
         """In-flight requests retain their adapter slots."""
