@@ -59,6 +59,16 @@ env -u TRITON_INTERPRET python benchmark/echo/bench_eviction_grid.py --repeats 5
 
 ### DeepSeek-V4-Flash-0731 吞吐验收
 
+要同时测 C4 KV 搬运量，在 D 端的 `--hisparse-config` 中加入 `"echo_transfer_stats": true`。给 Python `bench_serving` 命令追加 `--echo-transfer-stats-url http://127.0.0.1:32072`，地址指向本次负载独占的 Decode 实例。客户端在预热后、计时前清零，在计时结束后读取一次。结果打印到终端并写入结果 JSONL 的 `echo_transfer_stats` 字段。自定义压测程序也可在相同边界分别 POST 到 D 端的 `/echo_transfer_stats/reset` 和 `/echo_transfer_stats/read`。
+
+GPU 用 64 位整数累计实际预取条数 P、清理掉的预取条数 W、精确 Top-k 的唯一缺失条数 M。先汇总此实例各 GPU 的物理传输，再计算以下三项。TP 多个 rank 分别搬运同一条 KV 时，各计一笔。
+
+| 字段 | 定义 |
+| --- | --- |
+| `wasted_kv_bytes` | 584 × W 字节，含 C4 value 和 scale |
+| `wasted_kv_h2d_fraction` | W / (M + W)，总搬运为零时返回 0 |
+| `on_demand_host_records` | M − (P − W)，精确召回中仍需从 Host 读取的条数 |
+
 用同一 P/D 集群、TP=4、prompt、采样参数和计时方式分别跑原生和 ECHO。D 端保留原配置：`top_k=512`、`device_buffer_size=1536`、`host_to_device_ratio=10` 和 `swap_in_block_size=960`。仅 ECHO 组再设置 `echo_pool_size=136448`、`echo_alpha=0.5` 和 `echo_prefetch_fraction=0.01`。两组沿用相同的 Decode 并发上限。每组预热，并为每次运行指定独立的 `bench_serving --output-file`。记录每组的峰值 running 和 retract，以及实际生成的 token 数。
 
 | 负载 | 并发 / 请求数 | 每请求输入 / 输出 token | 输入 token 总数 | 输出 token 总数 | 此部署已报告的原生输出 tok/s |

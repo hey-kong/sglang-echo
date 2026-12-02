@@ -964,9 +964,11 @@ class TokenizerControlMixin:
             safe_to_restore=safe_to_restore,
         )
 
-    async def get_internal_state(self: TokenizerManager) -> List[Dict[Any, Any]]:
+    async def get_internal_state(
+        self: TokenizerManager, req: Optional[GetInternalStateReq] = None
+    ) -> List[Dict[Any, Any]]:
         self.auto_create_handle_loop()
-        req = GetInternalStateReq()
+        req = req or GetInternalStateReq()
         responses: List[
             GetInternalStateReqOutput
         ] = await self.get_internal_state_communicator(req)

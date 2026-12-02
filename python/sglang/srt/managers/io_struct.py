@@ -2335,7 +2335,7 @@ class ScaleElasticEPReqOutput(BaseReq, kw_only=True):
 
 
 class GetInternalStateReq(BaseReq, kw_only=True):
-    pass
+    echo_transfer_stats: Optional[Literal["reset", "read"]] = None
 
 
 class GetInternalStateReqOutput(BaseReq, kw_only=True):

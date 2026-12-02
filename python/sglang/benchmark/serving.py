@@ -1547,6 +1547,13 @@ async def benchmark(
             if profile_output.success:
                 print("Profiler started")
 
+    echo_stats_url = getattr(args, "echo_transfer_stats_url", None)
+    if echo_stats_url:
+        echo_stats_url = echo_stats_url.rstrip("/") + "/echo_transfer_stats"
+        response = requests.post(
+            f"{echo_stats_url}/reset", headers=get_auth_headers(), timeout=60
+        )
+        response.raise_for_status()
     # Run all requests
     benchmark_start_time = time.perf_counter()
     tasks: List[asyncio.Task] = []
@@ -1663,6 +1670,14 @@ async def benchmark(
 
     # Compute metrics and print results
     benchmark_duration = time.perf_counter() - benchmark_start_time
+    echo_stats = None
+    if echo_stats_url:
+        response = requests.post(
+            f"{echo_stats_url}/read", headers=get_auth_headers(), timeout=60
+        )
+        response.raise_for_status()
+        echo_stats = response.json()
+        print("ECHO C4 transfers", json.dumps(echo_stats))
     metrics, output_lens = calculate_metrics(
         input_requests=None if is_multi_turn else benchmark_requests,
         outputs=outputs,
@@ -1907,6 +1922,8 @@ async def benchmark(
             "max_concurrent_requests": metrics.max_concurrent_requests,
         }
 
+        if echo_stats is not None:
+            result["echo_transfer_stats"] = echo_stats
         if goodput:
             result.update(msgspec.structs.asdict(goodput))
 
@@ -2670,6 +2687,10 @@ def cli_main():
         help="Benchmark PD disaggregation server",
     )
 
+    parser.add_argument(
+        "--echo-transfer-stats-url",
+        help="C4 decode server base URL. Reset transfer counters after warmup and read them after timing.",
+    )
     # Create a mutually exclusive group for profiling URLs
     # In PD separated mode, prefill and decode workers must be profiled separately
     profile_url_group = parser.add_mutually_exclusive_group()

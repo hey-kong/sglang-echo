@@ -7,6 +7,18 @@ import triton
 import triton.language as tl
 
 
+def summarize_c4_transfers(workers):
+    # Sum counts before taking the ratio; DP workers can see different loads.
+    p = sum(worker["p"] for worker in workers)
+    w = sum(worker["w"] for worker in workers)
+    m = sum(worker["m"] for worker in workers)
+    return {
+        "wasted_kv_bytes": 584 * w,
+        "wasted_kv_h2d_fraction": w / (m + w) if m + w else 0.0,
+        "on_demand_host_records": m - (p - w),
+    }
+
+
 @triton.jit
 def _begin_step(epoch, plan, hist):
     # All layers share the plan/histogram on the ordered forward stream.
@@ -58,9 +70,12 @@ def _histogram(
 
 
 @triton.jit
-def _cutoff(plan, hist, free_count):
+def _cutoff(plan, hist, free_count, counters=None):
     need = tl.load(plan)
     if need > 0:
+        if counters is not None:
+            # One program per layer/step, including when prefetch is disabled.
+            tl.store(counters + 2, tl.load(counters + 2) + need)
         available = tl.load(free_count)
         take = tl.minimum(need, available)
         tl.store(free_count, available - take)
@@ -260,7 +275,7 @@ def _map_c4_write(
 
 @triton.jit
 def _discard_prefetch(
-    host_ids, budgets, reverse, WIDTH: tl.constexpr, BLOCK: tl.constexpr
+    host_ids, budgets, reverse, WIDTH: tl.constexpr, BLOCK: tl.constexpr, counters=None
 ):
     row = tl.program_id(1)
     start = tl.program_id(0) * BLOCK
@@ -271,7 +286,15 @@ def _discard_prefetch(
         host = tl.load(host_ids + stage, col < used, other=-1)
         slot = tl.load(reverse + host, host >= 0, other=-1)
         # A guaranteed recall has already promoted the selected predictions.
-        tl.store(reverse + host, -1, (host >= 0) & (slot == -3 - stage))
+        discard = (host >= 0) & (slot == -3 - stage)
+        tl.store(reverse + host, -1, discard)
+        if counters is not None:
+            row_counts = counters + row * 3
+            if start == 0:
+                tl.store(row_counts, tl.load(row_counts) + used)
+            wasted = tl.sum(discard.to(tl.int32), 0)
+            if wasted > 0:
+                tl.atomic_add(row_counts + 1, wasted.to(tl.int64), sem="relaxed")
 
 
 @triton.jit
@@ -312,7 +335,9 @@ def _observe(
 
 
 class EchoCache:
-    def __init__(self, coordinator, capacity, max_batch, alpha, fraction):
+    def __init__(
+        self, coordinator, capacity, max_batch, alpha, fraction, transfer_stats=False
+    ):
         from sglang.kernels.jit.utils import load_jit
 
         c = coordinator
@@ -341,12 +366,21 @@ class EchoCache:
             raise ValueError(
                 "ECHO C4 requires the V4 64-slot page with 576 value and 8 scale bytes per token"
             )
+        if transfer_stats and not c.is_dsv4_hisparse:
+            raise ValueError("echo_transfer_stats requires the DeepSeek-V4 C4 cache")
         self.first = allocator.reserve_tail(capacity)
         self.capacity, self.alpha, self.fraction = capacity, alpha, fraction
         # Both passes are captured once. Only their device-side loop bounds
         # depend on the misses at replay time.
         self.eviction_grid = (min(32, triton.cdiv(capacity, 256)),)
         self.c = c
+        # P and W are sharded by batch row to avoid a global atomic on every
+        # tile. Only row zero's M is used. Preserve addresses across resets.
+        self.transfer_counts = (
+            torch.zeros((max_batch, 3), dtype=torch.int64, device=c.device)
+            if transfer_stats
+            else None
+        )
         layers = c.mem_pool_device.layer_num
         slots = c.req_to_host_pool.shape[0]
         opt = {"dtype": torch.int32, "device": c.device}
@@ -534,7 +568,7 @@ class EchoCache:
         _histogram[self.eviction_grid](
             priority, epoch, free_count, self.plan, self.hist, self.capacity, 256
         )
-        _cutoff[(1,)](self.plan, self.hist, free_count)
+        _cutoff[(1,)](self.plan, self.hist, free_count, self.transfer_counts)
         _candidates[self.eviction_grid](
             priority, epoch, self.indices, self.plan, self.capacity, 256
         )
@@ -550,6 +584,7 @@ class EchoCache:
                 self.reverse[layer],
                 self.stage_width,
                 128,
+                self.transfer_counts,
             )
             self.budgets.zero_()
         _resolve[grid](

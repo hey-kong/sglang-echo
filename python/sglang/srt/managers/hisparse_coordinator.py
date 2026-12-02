@@ -552,6 +552,7 @@ class HiSparseCoordinator:
         echo_alpha: float = 0.5,
         echo_prefetch_fraction: float = 0.01,
         max_running_requests: Optional[int] = None,
+        echo_transfer_stats: bool = False,
     ):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -760,6 +761,7 @@ class HiSparseCoordinator:
                 max_running_requests or req_to_token_pool.size,
                 echo_alpha,
                 echo_prefetch_fraction,
+                transfer_stats=echo_transfer_stats,
             )
             if self.is_dsv4_hisparse:
                 self.token_to_kv_pool_allocator.echo_decode = True

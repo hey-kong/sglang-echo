@@ -24,6 +24,46 @@ def ints(data):
     return torch.tensor(data, dtype=torch.int32, device=device)
 
 
+@pytest.mark.skipif(
+    not (interpreter or on_gpu), reason="requires Triton interpreter or CUDA"
+)
+def test_c4_transfer_counts_from_budget_discard_and_miss_plan():
+    hosts = ints([[0, 1, 2, 3, 4], [-1] * 5, [5, 6, 7, -1, -1]])
+    budgets = ints([5, 0, 3])
+    counts = torch.zeros((3, 3), dtype=torch.int64, device=device)
+    before = ints([41, -4, -5, 42, -7, -13, 43, -15])
+
+    def step():
+        reverse = before.clone()
+        echo._cutoff[(1,)](ints([6] + [0] * 8), ints([0] * 256), ints([10]), counts)
+        echo._discard_prefetch[(3, 3)](hosts, budgets, reverse, 5, 2, counts)
+        assert reverse.tolist() == [41, -1, -1, 42, -1, -1, 43, -1]
+
+    counts[0] = 2**32
+    step()
+    assert counts[0].tolist() == [2**32 + 5, 2**32 + 3, 2**32 + 6]
+    counts.zero_()
+    step()
+    step()
+    assert counts.tolist() == [[10, 6, 12], [0, 0, 0], [6, 4, 0]]
+    # On a layer/step without prefetch, guaranteed misses still count.
+    echo._cutoff[(1,)](ints([4] + [0] * 8), ints([0] * 256), ints([10]), counts)
+    p, w, m = counts.sum(dim=0).tolist()
+    assert echo.summarize_c4_transfers(
+        [{"p": p, "w": w, "m": m}, {"p": 0, "w": 0, "m": 3}]
+    ) == {
+        "wasted_kv_bytes": 5840,
+        "wasted_kv_h2d_fraction": 10 / 29,
+        "on_demand_host_records": 13,
+    }
+    assert (
+        echo.summarize_c4_transfers([{"p": 0, "w": 0, "m": 0}])[
+            "wasted_kv_h2d_fraction"
+        ]
+        == 0.0
+    )
+
+
 def test_backup_gather_extends_only_the_exhausted_host_page():
     pool = torch.tensor([[-1] * 4, [6, 7, -1, -1], [4, 5, -1, -1]])
     allocated = torch.tensor([0, 2, 2])
@@ -364,7 +404,7 @@ def test_fused_index_and_graph_recall(c4):
     if c4:
         # The test pool reserves a full C4 page, twice the exact working set.
         capacity, c.page_size = 64, 64
-    cache = echo.EchoCache(c, capacity, 2, 0.5, 0.001)
+    cache = echo.EchoCache(c, capacity, 2, 0.5, 0.001, transfer_stats=c4)
     assert cache.stage_width == k
     q = torch.randn((2, heads, 128), device=device).to(torch.float8_e4m3fn)
     keys = torch.randn((2 * n, 128), device=device).to(torch.float8_e4m3fn)
@@ -427,6 +467,8 @@ def test_fused_index_and_graph_recall(c4):
     torch.testing.assert_close(
         actual[:, k // 2 :], expected[:, k // 2 :].bitwise_xor(255)
     )
+    if c4:
+        assert cache.transfer_counts.sum(0).tolist() == [2 * k, k, 2 * k]
     src.bitwise_xor_(255)
     assert (cache.reverse >= -1).all()
     assert (cache.owner >= 0).sum().item() == 2 * k
@@ -445,6 +487,12 @@ def test_fused_index_and_graph_recall(c4):
         actual_scores = cache.scores(0, q, packed, weights, lens, pages, reqs, n)
         cache.observe(0, actual_scores, selected, lens, reqs)
         locations = cache.recall(0, reqs, lens, selected)
+
+    if c4:
+        cache.transfer_counts.zero_()
+        graph.replay()  # previously selected rows are still resident
+        p, w, m = cache.transfer_counts.sum(0).tolist()
+        assert m == 0 and p == w
 
     for positions in (torch.arange(k), torch.arange(n - k, n), torch.arange(k) // 2):
         selected.copy_(positions.expand(2, -1))
