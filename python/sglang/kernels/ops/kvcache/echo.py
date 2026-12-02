@@ -13,10 +13,24 @@ def summarize_c4_transfers(workers):
     w = sum(worker["w"] for worker in workers)
     m = sum(worker["m"] for worker in workers)
     return {
+        "p": p,
+        "w": w,
+        "m": m,
         "wasted_kv_bytes": 584 * w,
         "wasted_kv_h2d_fraction": w / (m + w) if m + w else 0.0,
         "on_demand_host_records": m - (p - w),
     }
+
+
+def summarize_c4_transfers_by_layer(workers):
+    """Combine each worker's TP-reduced [C4 layer, (P, W, M)] counts."""
+    per_layer = []
+    for layer, contributions in enumerate(
+        zip(*(worker["per_layer"] for worker in workers), strict=True)
+    ):
+        p, w, m = (sum(column) for column in zip(*contributions, strict=True))
+        per_layer.append({"c4_layer_id": layer, "p": p, "w": w, "m": m})
+    return {**summarize_c4_transfers(per_layer), "per_layer": per_layer}
 
 
 @triton.jit
@@ -385,14 +399,13 @@ class EchoCache:
         # depend on the misses at replay time.
         self.eviction_grid = (min(32, triton.cdiv(capacity, 256)),)
         self.c = c
-        # P and W are sharded by batch row to avoid a global atomic on every
-        # tile. Only row zero's M is used. Preserve addresses across resets.
+        layers = c.mem_pool_device.layer_num
+        # Within each layer, P and W are sharded by batch row. Row zero holds M.
         self.transfer_counts = (
-            torch.zeros((max_batch, 3), dtype=torch.int64, device=c.device)
+            torch.zeros((layers, max_batch, 3), dtype=torch.int64, device=c.device)
             if transfer_stats
             else None
         )
-        layers = c.mem_pool_device.layer_num
         slots = c.req_to_host_pool.shape[0]
         opt = {"dtype": torch.int32, "device": c.device}
         self.owner = torch.full((layers, capacity), -1, **opt)
@@ -591,7 +604,10 @@ class EchoCache:
         _histogram[self.eviction_grid](
             priority, epoch, free_count, self.plan, self.hist, self.capacity, 256
         )
-        _cutoff[(1,)](self.plan, self.hist, free_count, self.transfer_counts)
+        counters = (
+            self.transfer_counts[layer] if self.transfer_counts is not None else None
+        )
+        _cutoff[(1,)](self.plan, self.hist, free_count, counters)
         _candidates[self.eviction_grid](
             priority, epoch, self.indices, self.plan, self.capacity, 256
         )
@@ -607,7 +623,7 @@ class EchoCache:
                 self.reverse[layer],
                 self.stage_width,
                 128,
-                self.transfer_counts,
+                counters,
             )
             self.budgets.zero_()
         _resolve[grid](

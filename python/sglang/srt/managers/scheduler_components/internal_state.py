@@ -82,12 +82,11 @@ class SchedulerInternalStateController:
             counts.zero_()
             stream.synchronize()
             return {}
-        totals = counts.sum(dim=0).cpu()
+        totals = counts.sum(dim=1).cpu()
         # Count physical transfers on every GPU executing this DP batch.
         if scheduler.dp_tp_group.world_size > 1:
             torch.distributed.all_reduce(totals, group=scheduler.dp_tp_cpu_group)
-        p, w, m = totals.tolist()
-        return {"p": p, "w": w, "m": m}
+        return {"per_layer": totals.tolist()}
 
     def _add_topology(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler

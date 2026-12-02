@@ -30,38 +30,69 @@ def ints(data):
 def test_c4_transfer_counts_from_budget_discard_and_miss_plan():
     hosts = ints([[0, 1, 2, 3, 4], [-1] * 5, [5, 6, 7, -1, -1]])
     budgets = ints([5, 0, 3])
-    counts = torch.zeros((3, 3), dtype=torch.int64, device=device)
+    counts = torch.zeros((3, 3, 3), dtype=torch.int64, device=device)
     before = ints([41, -4, -5, 42, -7, -13, 43, -15])
 
-    def step():
+    def step(layer):
+        counters = counts[layer]
         reverse = before.clone()
-        echo._cutoff[(1,)](ints([6] + [0] * 8), ints([0] * 256), ints([10]), counts)
-        echo._discard_prefetch[(3, 3)](hosts, budgets, reverse, 5, 2, counts)
+        echo._cutoff[(1,)](ints([6] + [0] * 8), ints([0] * 256), ints([10]), counters)
+        echo._discard_prefetch[(3, 3)](hosts, budgets, reverse, 5, 2, counters)
         assert reverse.tolist() == [41, -1, -1, 42, -1, -1, 43, -1]
 
-    counts[0] = 2**32
-    step()
-    assert counts[0].tolist() == [2**32 + 5, 2**32 + 3, 2**32 + 6]
+    counts[1, 0] = 2**32
+    step(1)
+    assert counts[1, 0].tolist() == [2**32 + 5, 2**32 + 3, 2**32 + 6]
     counts.zero_()
-    step()
-    step()
-    assert counts.tolist() == [[10, 6, 12], [0, 0, 0], [6, 4, 0]]
-    # On a layer/step without prefetch, guaranteed misses still count.
-    echo._cutoff[(1,)](ints([4] + [0] * 8), ints([0] * 256), ints([10]), counts)
-    p, w, m = counts.sum(dim=0).tolist()
-    assert echo.summarize_c4_transfers(
-        [{"p": p, "w": w, "m": m}, {"p": 0, "w": 0, "m": 3}]
-    ) == {
-        "wasted_kv_bytes": 5840,
-        "wasted_kv_h2d_fraction": 10 / 29,
-        "on_demand_host_records": 13,
-    }
-    assert (
-        echo.summarize_c4_transfers([{"p": 0, "w": 0, "m": 0}])[
-            "wasted_kv_h2d_fraction"
+    step(1)
+    step(1)
+    assert counts[1].tolist() == [[10, 6, 12], [0, 0, 0], [6, 4, 0]]
+    # A second layer has only exact misses. The third is idle.
+    echo._cutoff[(1,)](ints([4] + [0] * 8), ints([0] * 256), ints([10]), counts[0])
+    assert counts.sum(dim=1).tolist() == [[0, 0, 4], [16, 10, 12], [0, 0, 0]]
+
+
+def test_c4_summary_aggregates_matching_layers_across_workers():
+    summary = echo.summarize_c4_transfers_by_layer(
+        [
+            {"per_layer": [[0, 0, 4], [16, 10, 12], [0, 0, 0]]},
+            {"per_layer": [[2, 1, 3], [1, 0, 2], [0, 0, 0]]},
         ]
-        == 0.0
     )
+    assert summary == {
+        "p": 19,
+        "w": 11,
+        "m": 21,
+        "wasted_kv_bytes": 584 * 11,
+        "wasted_kv_h2d_fraction": 11 / 32,
+        "on_demand_host_records": 13,
+        "per_layer": [
+            {"c4_layer_id": 0, "p": 2, "w": 1, "m": 7},
+            {"c4_layer_id": 1, "p": 17, "w": 10, "m": 14},
+            {"c4_layer_id": 2, "p": 0, "w": 0, "m": 0},
+        ],
+    }
+
+
+def test_c4_summary_after_reset():
+    summary = echo.summarize_c4_transfers_by_layer([{"per_layer": [[0, 0, 0]]}])
+    assert summary["wasted_kv_h2d_fraction"] == 0.0
+    assert summary["per_layer"] == [{"c4_layer_id": 0, "p": 0, "w": 0, "m": 0}]
+
+
+@pytest.mark.parametrize("prefetched", [0, 100])
+def test_c4_summary_distinguishes_useful_prefetch_with_equal_on_demand(prefetched):
+    summary = echo.summarize_c4_transfers_by_layer(
+        [{"per_layer": [[prefetched, 0, prefetched + 10]]}]
+    )
+    raw = {"p": prefetched, "w": 0, "m": prefetched + 10}
+    assert summary == {
+        **raw,
+        "wasted_kv_bytes": 0,
+        "wasted_kv_h2d_fraction": 0.0,
+        "on_demand_host_records": 10,
+        "per_layer": [{"c4_layer_id": 0, **raw}],
+    }
 
 
 def test_backup_gather_extends_only_the_exhausted_host_page():
@@ -397,6 +428,7 @@ def test_fused_index_and_graph_recall(c4, threshold):
         src = torch.empty((2 * n, width), dtype=torch.uint8, pin_memory=True)
         dst = torch.zeros((128, width), dtype=torch.uint8, device=device)
     src.random_(0, 256)
+    device_layers = [dst, torch.zeros_like(dst)] if c4 else [dst]
     c = SimpleNamespace(
         token_to_kv_pool_allocator=SimpleNamespace(
             hisparse_attn_allocator=SimpleNamespace(reserve_tail=lambda _: 64)
@@ -409,9 +441,11 @@ def test_fused_index_and_graph_recall(c4, threshold):
         req_to_host_pool=host_map,
         num_real_reqs=ints([2]),
         mem_pool_device=SimpleNamespace(
-            kv_buffer=[dst], layer_num=1, bytes_per_page_padded=page_bytes
+            kv_buffer=device_layers,
+            layer_num=len(device_layers),
+            bytes_per_page_padded=page_bytes,
         ),
-        mem_pool_host=SimpleNamespace(kv_buffer=[src], size=2 * n),
+        mem_pool_host=SimpleNamespace(kv_buffer=[src] * len(device_layers), size=2 * n),
         item_size_bytes=584 if c4 else width,
         req_to_device_buffer=ints([[0], [1], [2]]),
         top_k_device_locs_buffer=ints([[-1] * k] * 3),
@@ -459,7 +493,7 @@ def test_fused_index_and_graph_recall(c4, threshold):
         locs = cache.recall(0, reqs, lens, selected).cpu().long()
         ids = selected.cpu().long() + torch.arange(2)[:, None] * n
         torch.testing.assert_close(payload(dst.cpu(), locs), payload(src, ids))
-        assert cache.transfer_counts.sum(0).tolist() == [0, 0, 2 * k]
+        assert cache.transfer_counts[0].sum(0).tolist() == [0, 0, 2 * k]
         for row in (1, 2):
             cache.release(row, host_map[row])
         cache.latest[1:] = -1
@@ -503,7 +537,7 @@ def test_fused_index_and_graph_recall(c4, threshold):
         actual[:, k // 2 :], expected[:, k // 2 :].bitwise_xor(255)
     )
     if c4:
-        assert cache.transfer_counts.sum(0).tolist() == [2 * k, k, 2 * k]
+        assert cache.transfer_counts[0].sum(0).tolist() == [2 * k, k, 2 * k]
     src.bitwise_xor_(255)
     assert (cache.reverse >= -1).all()
     assert (cache.owner >= 0).sum().item() == 2 * k
@@ -516,7 +550,7 @@ def test_fused_index_and_graph_recall(c4, threshold):
     cache.recall(0, reqs, lens, selected)
     assert (cache.reverse >= -1).all()
     assert torch.equal(cache.priority == 0, cache.owner < 0)
-    assert cache.free_count.item() == capacity - cache.owner.ge(0).sum().item()
+    assert cache.free_count[0].item() == capacity - cache.owner[0].ge(0).sum().item()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         actual_scores = cache.scores(0, q, packed, weights, lens, pages, reqs, n)
@@ -526,7 +560,7 @@ def test_fused_index_and_graph_recall(c4, threshold):
     if c4:
         cache.transfer_counts.zero_()
         graph.replay()  # previously selected rows are still resident
-        p, w, m = cache.transfer_counts.sum(0).tolist()
+        p, w, m = cache.transfer_counts[0].sum(0).tolist()
         assert m == 0 and p == w
 
     for positions in (torch.arange(k), torch.arange(n - k, n), torch.arange(k) // 2):
@@ -580,3 +614,10 @@ def test_fused_index_and_graph_recall(c4, threshold):
         payload(dst.cpu(), locations.cpu().long()), payload(src, ids)
     )
     assert (cache.reverse >= -1).all()
+
+    if c4:
+        first_layer = cache.transfer_counts[0].clone()
+        assert not cache.transfer_counts[1].any()
+        cache.recall(1, reqs, lens, selected)
+        assert cache.transfer_counts[1].sum(0).tolist() == [0, 0, 2 * k]
+        assert torch.equal(cache.transfer_counts[0], first_layer)

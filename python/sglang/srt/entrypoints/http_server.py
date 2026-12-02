@@ -907,9 +907,9 @@ async def echo_transfer_stats(action: Literal["reset", "read"]):
             )
     if action == "reset":
         return Response(status_code=HTTPStatus.NO_CONTENT)
-    from sglang.kernels.ops.kvcache.echo import summarize_c4_transfers
+    from sglang.kernels.ops.kvcache.echo import summarize_c4_transfers_by_layer
 
-    return summarize_c4_transfers(states)
+    return summarize_c4_transfers_by_layer(states)
 
 
 # example usage:

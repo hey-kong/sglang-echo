@@ -61,13 +61,15 @@ env -u TRITON_INTERPRET python benchmark/echo/bench_eviction_grid.py --repeats 5
 
 要同时测 C4 KV 搬运量，在 D 端的 `--hisparse-config` 中加入 `"echo_transfer_stats": true`。给 Python `bench_serving` 命令追加 `--echo-transfer-stats-url http://127.0.0.1:32072`，地址指向本次负载独占的 Decode 实例。客户端在预热后、计时前清零，在计时结束后读取一次。结果打印到终端并写入结果 JSONL 的 `echo_transfer_stats` 字段。自定义压测程序也可在相同边界分别 POST 到 D 端的 `/echo_transfer_stats/reset` 和 `/echo_transfer_stats/read`。
 
-GPU 用 64 位整数累计实际预取条数 P、清理掉的预取条数 W、精确 Top-k 的唯一缺失条数 M。先汇总此实例各 GPU 的物理传输，再计算以下三项。TP 多个 rank 分别搬运同一条 KV 时，各计一笔。
+GPU 按 C4 层用 64 位整数累计实际预取条数 P、清理掉的预取条数 W、精确 Top-k 的唯一缺失条数 M。`echo_transfer_stats.per_layer` 中每项包含 `c4_layer_id`、`p`、`w` 和 `m`，按 C4 缓存池从 0 开始的 `compress_layer_id` 排列，零搬运的层也会列出。各 GPU 对应层的物理传输相加，TP 多个 rank 分别搬运同一条 KV 时，各计一笔。顶层 `p`、`w`、`m` 分别是各层计数之和，并用于计算以下三项。
 
 | 字段 | 定义 |
 | --- | --- |
 | `wasted_kv_bytes` | 584 × W 字节，含 C4 value 和 scale |
 | `wasted_kv_h2d_fraction` | W / (M + W)，总搬运为零时返回 0 |
 | `on_demand_host_records` | M − (P − W)，精确召回中仍需从 Host 读取的条数 |
+
+预热后若 `/reset` 失败，本轮在发送正式请求前停止。计时结束后若 `/read` 超时、返回 HTTP 错误或响应无法解析，客户端仍将完成请求数、耗时和 TPS 写入同一条 JSONL 记录，并在 `echo_transfer_stats_error` 中记录错误的 `type` 和 `message`。读取统计的等待时间不计入 TPS。
 
 用同一版本做 C4 阈值对照时，在两次 D 端启动参数中分别设置 `"echo_c4_threshold": "ema"` 和 `"echo_c4_threshold": "max_ema_last"`（默认）。两组均启用统计，保持预取预算、池容量和请求相同。先比较无效预取占比，再比较按需补回条数和输出 TPS。分数阈值快速回落时，较高的门槛可能削减有用预取。
 

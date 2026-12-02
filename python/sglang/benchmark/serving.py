@@ -1670,14 +1670,6 @@ async def benchmark(
 
     # Compute metrics and print results
     benchmark_duration = time.perf_counter() - benchmark_start_time
-    echo_stats = None
-    if echo_stats_url:
-        response = requests.post(
-            f"{echo_stats_url}/read", headers=get_auth_headers(), timeout=60
-        )
-        response.raise_for_status()
-        echo_stats = response.json()
-        print("ECHO C4 transfers", json.dumps(echo_stats))
     metrics, output_lens = calculate_metrics(
         input_requests=None if is_multi_turn else benchmark_requests,
         outputs=outputs,
@@ -1922,8 +1914,29 @@ async def benchmark(
             "max_concurrent_requests": metrics.max_concurrent_requests,
         }
 
-        if echo_stats is not None:
-            result["echo_transfer_stats"] = echo_stats
+        if echo_stats_url:
+            try:
+                response = requests.post(
+                    f"{echo_stats_url}/read", headers=get_auth_headers(), timeout=60
+                )
+                response.raise_for_status()
+                stats = response.json()
+                required = {
+                    "wasted_kv_bytes",
+                    "wasted_kv_h2d_fraction",
+                    "on_demand_host_records",
+                }
+                if not isinstance(stats, dict) or not required.issubset(stats):
+                    raise ValueError("Missing C4 transfer summary in /read response")
+            except (requests.RequestException, ValueError) as exc:
+                result["echo_transfer_stats_error"] = {
+                    "type": type(exc).__name__,
+                    "message": str(exc),
+                }
+                print(f"ECHO C4 statistics unavailable: {exc}", file=sys.stderr)
+            else:
+                result["echo_transfer_stats"] = stats
+                print("ECHO C4 transfers", json.dumps(stats))
         if goodput:
             result.update(msgspec.structs.asdict(goodput))
 
