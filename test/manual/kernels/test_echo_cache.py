@@ -4,6 +4,7 @@ import importlib.util
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -22,6 +23,34 @@ device = "cpu" if interpreter else "cuda"
 
 def ints(data):
     return torch.tensor(data, dtype=torch.int32, device=device)
+
+
+def test_sm90_chunk_forwards_schedule_layer_and_global_row(monkeypatch):
+    launcher = Mock()
+    monkeypatch.setattr(echo, "_sm90_paged_indexer", lambda heads: launcher)
+    cache = echo.EchoCache.__new__(echo.EchoCache)
+    cache.ema, cache.last_exact = torch.rand(2, 5), torch.rand(2, 5)
+    cache.budgets = torch.zeros(4, dtype=torch.int32)
+    cache.fraction = 0.01
+    cache._args = lambda layer: ()
+    q = torch.empty((2, 1, 32, 128), dtype=torch.float8_e4m3fn)
+    keys = torch.empty((10, 64, 1, 132), dtype=torch.uint8)
+    weights = torch.ones(2, 32)
+    lens = torch.tensor([[301], [151]], dtype=torch.int32)
+    pages = torch.arange(10, dtype=torch.int32).view(2, 5)
+    reqs = torch.tensor([3, 4])
+    schedule = torch.tensor([[0, 0], [1, 0], [2, 0]], dtype=torch.int32)
+    args = (1, q, keys, weights, lens, pages, reqs, 301, 2)
+    logits = cache.scores(*args, sm90_schedule=schedule)
+    assert logits.shape == (2, 301) and logits.stride() == (512, 1)
+    passed = launcher.scores.call_args.args
+    assert passed[5] is schedule and passed[6] is logits and passed[7] is reqs
+    assert passed[8].data_ptr() == cache.ema[1].data_ptr()
+    assert passed[9].data_ptr() == cache.last_exact[1].data_ptr()
+    assert passed[10] is cache.budgets and passed[11:] == (0.01, 2)
+    with pytest.raises(ValueError, match="SM90"):
+        cache.scores(*args, sm90_schedule=schedule.T)
+    launcher.scores.assert_called_once()
 
 
 @pytest.mark.skipif(
@@ -407,15 +436,23 @@ def test_c4_maps_only_completed_groups():
 
 
 @pytest.mark.parametrize(
-    ("c4", "threshold"),
-    [(False, "max_ema_last"), (True, "ema"), (True, "max_ema_last")],
+    ("c4", "threshold", "sm90_heads"),
+    [
+        (False, "max_ema_last", None),
+        (True, "ema", None),
+        (True, "max_ema_last", None),
+        (True, "ema", 32),
+        (True, "max_ema_last", 64),
+    ],
 )
 @pytest.mark.skipif(
     interpreter or not on_gpu, reason="requires NVIDIA SM89+ and mapped host memory"
 )
-def test_fused_index_and_graph_recall(c4, threshold):
+def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
+    if sm90_heads and torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("SM90 DeepGEMM comparison requires Hopper")
     torch.manual_seed(9)
-    n, k, heads, width = 16384, 16, 16, 32
+    n, k, heads, width = 16384, 16, sm90_heads or 16, 32
     capacity = 2 * k
     # Both requests share the physical tail, with different logical host spans.
     host_map = torch.full((3, n), -1, dtype=torch.int64, device=device)
@@ -472,6 +509,57 @@ def test_fused_index_and_graph_recall(c4, threshold):
     pages = torch.randperm(2 * n // 64, device=device).int().view(2, -1)
     reqs, lens = ints([1, 2]), ints([n, n])
 
+    if sm90_heads:
+        import deep_gemm
+
+        # Exercise strided TMA descriptors, including a padded page pitch.
+        backing = torch.empty(
+            (packed.shape[0], 64 * 132 + 256), device=device, dtype=packed.dtype
+        )
+        packed = backing[:, : 64 * 132].view_as(packed).copy_(packed)
+        weights = torch.nn.functional.pad(weights, (0, 8))[:, :heads]
+        # One schedule stresses ring wrap and row transitions, the other
+        # exercises cross-CTA budget contention and native SM assignment.
+        num_sms = 1 if sm90_heads == 32 else deep_gemm.get_num_sms()
+        full_schedule = deep_gemm.get_paged_mqa_logits_metadata(
+            lens[:, None], 64, num_sms
+        )
+        native = deep_gemm.fp8_paged_mqa_logits(
+            q[:, None],
+            packed,
+            weights,
+            lens[:, None],
+            pages,
+            deep_gemm.get_paged_mqa_logits_metadata(
+                lens[:, None], 64, deep_gemm.get_num_sms()
+            ),
+            n,
+            False,
+        )
+
+    def score(chunk=slice(None), logical_width=n):
+        row_q, row_lens = q[chunk], lens[chunk]
+        schedule = None
+        if sm90_heads:
+            row_q, row_lens = row_q[:, None], row_lens[:, None]
+            schedule = (
+                full_schedule
+                if chunk == slice(None)
+                else deep_gemm.get_paged_mqa_logits_metadata(row_lens, 64, num_sms)
+            )
+        return cache.scores(
+            0,
+            row_q,
+            packed,
+            weights[chunk],
+            row_lens,
+            pages[chunk],
+            reqs[chunk],
+            logical_width,
+            offset=chunk.start or 0,
+            sm90_schedule=schedule,
+        )
+
     def payload(t, ids):
         if not c4:
             return t[ids]
@@ -481,13 +569,37 @@ def test_fused_index_and_graph_recall(c4, threshold):
         return t[pg[..., None], torch.cat((value, scale), -1)]
 
     cache.latest[1:] = -1
+    if sm90_heads:
+        # Only a few specific native logits clear the threshold. Mask the
+        # highest position as unbacked and the other request as graph padding.
+        best = native[0].topk(k + 1)
+        cache.ema[0, 1] = best.values[-1]
+        if cache.last_exact is not None:
+            cache.last_exact[0, 1] = cache.ema[0, 1]
+        cache.latest[1] = best.indices[0]
+        c.num_real_reqs.fill_(1)
+        cache.kth_scores[:, 0, 2] = -1e9
+        assert torch.equal(score(), native)
+        expected = torch.nonzero(native[0] > best.values[-1]).flatten()
+        expected = expected[expected != best.indices[0]]
+        assert expected.numel() > 0
+        assert cache.budgets.tolist() == [expected.numel(), 0]
+        staged = cache.stage_hosts[: expected.numel()].long()
+        assert torch.equal(staged.sort().values, expected)
+        cache.recall(
+            0, reqs, lens, torch.full((2, k), -1, device=device, dtype=torch.int32)
+        )
+        cache.transfer_counts.zero_()
+        cache.kth_scores.fill_(float("inf"))
+        cache.latest[1] = -1
+        c.num_real_reqs.fill_(2)
     if cache.last_exact is not None:
         # Set the exact threshold to each row's maximum. Equality must skip
         # even with a very low EMA, while guaranteed recall still supplies K.
-        first = cache.scores(0, q, packed, weights, lens, pages, reqs, n)
+        first = score()
         cache.last_exact[0, 1:] = first.amax(dim=1)
         cache.ema.fill_(-1e9)
-        gated = cache.scores(0, q, packed, weights, lens, pages, reqs, n)
+        gated = score()
         assert torch.equal(gated, first) and not cache.budgets.any()
         selected = gated.topk(k).indices.int()
         locs = cache.recall(0, reqs, lens, selected).cpu().long()
@@ -499,21 +611,25 @@ def test_fused_index_and_graph_recall(c4, threshold):
         cache.latest[1:] = -1
         cache.transfer_counts.zero_()
     cache.kth_scores.fill_(-1e9)
-    logits = cache.scores(0, q, packed, weights, lens, pages, reqs, n)
-    # Independent FP32 formulation of FP8 MQA on the paged keys.
-    mapped = pages.long().unsqueeze(-1) * 64 + torch.arange(64, device=device)
-    mapped = mapped.view(2, n)
-    ref = (
-        torch.bmm(keys.float()[mapped], q.float().transpose(1, 2)).relu()
-        * weights.unsqueeze(1)
-    ).sum(-1) * scales[mapped]
-    torch.testing.assert_close(logits, ref, atol=0.002, rtol=0.0001)
+    logits = score()
+    if sm90_heads:
+        assert torch.equal(logits, native)
+        assert torch.equal(logits.topk(k).indices, native.topk(k).indices)
+    else:
+        # Independent FP32 formulation of FP8 MQA on the paged keys.
+        mapped = pages.long().unsqueeze(-1) * 64 + torch.arange(64, device=device)
+        mapped = mapped.view(2, n)
+        ref = (
+            torch.bmm(keys.float()[mapped], q.float().transpose(1, 2)).relu()
+            * weights.unsqueeze(1)
+        ).sum(-1) * scales[mapped]
+        torch.testing.assert_close(logits, ref, atol=0.002, rtol=0.0001)
     # The speculative transfer uses scratch only, even with a low threshold.
     assert (cache.owner == -1).all()
     assert cache.budgets.tolist() == [int(n * cache.fraction)] * 2
     assert (cache.reverse <= -3).sum().item() == cache.budgets.sum().item()
     cache.fraction = 0.0
-    control = cache.scores(0, q, packed, weights, lens, pages, reqs, n)
+    control = score()
     assert torch.equal(control, logits)
     cache.fraction = 0.001
     # Force the exact recall to use both sources in a single batch. Overwrite
@@ -553,7 +669,7 @@ def test_fused_index_and_graph_recall(c4, threshold):
     assert cache.free_count[0].item() == capacity - cache.owner[0].ge(0).sum().item()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        actual_scores = cache.scores(0, q, packed, weights, lens, pages, reqs, n)
+        actual_scores = score()
         cache.observe(0, actual_scores, selected, lens, reqs)
         locations = cache.recall(0, reqs, lens, selected)
 
@@ -592,18 +708,12 @@ def test_fused_index_and_graph_recall(c4, threshold):
     lens.copy_(ints(lengths))
     for row, length in enumerate(lengths):
         chunk = slice(row, row + 1)
-        scores = cache.scores(
-            0,
-            q[chunk],
-            packed,
-            weights[chunk],
-            lens[chunk],
-            pages[chunk],
-            reqs[chunk],
-            n,
-            offset=row,
-        )
-        torch.testing.assert_close(scores[0, :length], logits[row, :length])
+        scores = score(chunk, length)
+        if sm90_heads:
+            assert scores.shape == (1, length)
+            assert scores.stride(0) == (length + 255) // 256 * 256
+            assert torch.equal(scores[0], native[row, :length])
+        torch.testing.assert_close(scores[0], logits[row, :length])
         selected[row].copy_(scores[0, :length].topk(k).indices)
     assert cache.budgets.tolist() == [
         int(length * cache.fraction) for length in lengths

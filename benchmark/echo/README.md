@@ -30,12 +30,13 @@
 
 - 每层用预分配的空闲槽栈、最近访问步数和 Host ↔ GPU 双向映射管理共享池。精确 Top-k 先保护整个 batch 的命中槽，将不同的缺失 Host ID 压紧写入召回清单。全命中或空槽充足时跳过驻留槽扫描。需要淘汰时，在轮转窗口内按最近访问时间分桶，优先淘汰最久未命中的槽。窗口大小为池大小与 `max(2048, 8 × 所需淘汰数)` 的较小值。窗口内可淘汰项不足时从其余未受保护的槽补齐。请求结束时逐层归还驻留槽。
 - 每个执行 Indexer 的层按请求保存第 k 大分数的 EMA。首次拿到完整的 k 个有效分数后初始化。DeepSeek-V4 C4 默认同时保存最近一次有效的精确第 k 大分数，下一步用它与 EMA 的较大值作为阈值。GLM 继续使用 EMA。分数严格大于阈值的缺失项可进入临时 GPU 缓冲，每行实际预取量最多为 `min(index_topk, floor(有效索引长度 × echo_prefetch_fraction))`。精确 Top-k 完成后，从暂存区或 Host 补齐必要 KV，丢弃未入选的预测。阈值偏低会增加传输，错误候选不会挤出共享池中原有的 KV。
-- 融合 CUDA kernel 里，SM90 及以上的加载 warp 以一维 TMA 和事务屏障装入两级 K 缓冲，SM89 使用 `cp.async`。计算 warp 用 FP8 Tensor Core MMA 打分，预取 warp 消费四级分数缓冲，通过映射的 pinned host memory 取回候选 KV。长行由多个 CTA 协作打分；每个预取 warp 对同一分数块内的候选并行判定缺失，并批量申请预算。设置预取比例为 0 时，服务使用模型原生 paged Indexer，跳过 EMA 更新，继续使用共享池和精确召回。该组和非零预取组的差异也包括打分内核；GPU 单测另外在同一自定义打分核内对比开关预取的分数。自定义 Indexer 与论文版 DeepGEMM 的调度和浮点归约顺序有差异，与原生模型比精度时需核对接近并列的 Top-k 分数。
+- Hopper（H20/H100/H200）上，DeepSeek-V4 C4 单步 FP8 decode 默认使用 DeepGEMM。开启预取时，SGLang JIT 使用已安装的 `sgl-deep-gemm==0.2.3.post2` 头文件编译其 SM90 paged MQA 打分核的融合版本。原生调度按 256 个 KV 位置分工，四个计算 warpgroup 各处理一个 64-token 页。一次跨 lane 归约完成后，计算 warp 将最终分数同时写入原生 logits 和四级共享缓冲。每个计算 warpgroup 配一个预取 warp，按有效行长、阈值和剩余预算，通过映射的 Host 内存把缺失的 C4 KV 写入 staging。随后仍对原生布局的 logits 执行精确 Top-k 和召回。显式选择其他 Hopper 打分后端时沿用所选后端，直接按需召回。
+- GLM 和其他已支持架构上的融合预取沿用 16-token 分块的 FP8 MMA 实现，其归约顺序可能影响接近并列的分数。所有架构在预取比例为 0 时均使用模型原生 paged Indexer，继续使用逐层共享池和精确召回。
 - GLM 的 IndexShare 层复用模型传来的精确索引，在本层的 KV 池中完成召回。DeepSeek-V4 仅对 C4 KV 工作集执行上述流程，沿用 HiSparse 的独立 Indexer K、SWA 和 C128 路径。
 
 ## 验证
 
-在仓库根目录运行。CPU 检查用 Triton 解释器执行元数据核。GPU 测试用真实的映射 Host 内存、随机重排的索引页和多请求执行融合打分，检查预算与无预取打分一致性，并在 CUDA Graph 重放后按字节比较召回的 KV。C4 的 value 与 scale 分区分别参与比较。
+在仓库根目录运行。CPU 检查用 Triton 解释器执行元数据核。GPU 测试用真实的映射 Host 内存、随机重排的索引页和多请求执行融合打分，检查预算与无预取打分一致性，并在 CUDA Graph 重放后按字节比较召回的 KV。C4 的 value 与 scale 分区分别参与比较。Hopper 用例另对 32 头和 64 头直接调用原版 DeepGEMM，逐元素比较有效 logits 和精确 Top-k，并覆盖非整页行长、分块预算、未备份位置及 CUDA Graph 填充行。
 
 ```bash
 TRITON_INTERPRET=1 python -m pytest -c /dev/null -q test/manual/kernels/test_echo_cache.py

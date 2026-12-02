@@ -852,6 +852,7 @@ class C4IndexerBackendMixin:
         else:
             assert len(weights.shape) == 3
             weights = weights.squeeze(2)
+        deepgemm_fp8 = False
         if use_fp4_indexer and not use_aiter_fp4:
             weights = weights.float()
             if envs.SGLANG_OPT_USE_TILELANG_INDEXER.get():
@@ -878,6 +879,8 @@ class C4IndexerBackendMixin:
             fn = fp8_paged_mqa_logits_triton
         else:
             from deep_gemm import fp8_paged_mqa_logits as fn
+
+            deepgemm_fp8 = True
 
         query_rows = q_indexer[0].shape[0] if use_fp4_indexer else q_indexer.shape[0]
 
@@ -1081,7 +1084,13 @@ class C4IndexerBackendMixin:
             )
 
             echo = hisparse_coordinator.echo if hisparse_decode else None
-            if echo is not None and echo.prefetch_enabled:
+            # The Hopper extension consumes DeepGEMM's schedule and native
+            # score fragments. Honor explicitly selected alternate scorers.
+            echo_prefetch = echo is not None and echo.prefetch_enabled
+            sm90_prefetch = echo_prefetch and get_platform().is_sm90
+            if sm90_prefetch:
+                echo_prefetch = deepgemm_fp8
+            if echo_prefetch:
                 echo_layer = token_to_kv_pool.layer_mapping[
                     c4_indexer.layer_id
                 ].compress_layer_id
@@ -1093,18 +1102,20 @@ class C4IndexerBackendMixin:
                 topk_plan: Optional[torch.Tensor] = None,
             ) -> None:
                 row_q = (q[0][rows], q[1][rows]) if isinstance(q, tuple) else q[rows]
-                if echo is not None and echo.prefetch_enabled:
-                    # Keep the native row chunking and exact C4 Top-k plan.
+                if echo_prefetch:
+                    if sm90_prefetch:
+                        assert metadata is not None
                     logits = echo.scores(
                         echo_layer,
                         row_q,
                         c4_indexer_kv_cache,
                         weights[rows],
-                        c4_seq_lens[rows],
+                        _c4sl[rows] if sm90_prefetch else c4_seq_lens[rows],
                         page_table[rows],
                         echo_reqs[rows],
                         indexer_metadata.max_compressed_seq_len,
                         rows.start or 0,
+                        sm90_schedule=metadata if sm90_prefetch else None,
                     )
                 else:
                     logits = fn(
@@ -1118,7 +1129,7 @@ class C4IndexerBackendMixin:
                         False,
                     )
                 run_topk_transform(rows, logits, topk_plan)
-                if echo is not None and echo.prefetch_enabled:
+                if echo_prefetch:
                     echo.observe(
                         echo_layer,
                         logits,
