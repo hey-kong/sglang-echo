@@ -45,6 +45,18 @@ python -m pytest -q test/manual/kernels/test_echo_cache.py
 
 运行模型基准时，两种 ECHO 配置使用相同的请求、采样方式和并发，比较输出 token、逐步延迟和吞吐。对应论文图 18，分别记录不同上下文长度、batch size 和命中率下的 Indexer 时间、Guaranteed Recall 时间，以及两者的总时间。选择压缩后仍超过 Top-k 的上下文，并包括请求交错结束和槽位复用的批次。用 Nsight Systems 检查 Decode 图中的 indexer、recall 和 attention 顺序，用设备计数器或 profiler 确认带宽和时间。离线编译和 CPU 元数据测试无法给出端到端性能或精度结论。
 
+### 淘汰 kernel 的 grid 对比
+
+共享池初始化时，`_histogram` 和 `_candidates` 的 grid 均固定为 `min(32, ceil(池大小 / 256))` 个 block。CUDA Graph 重放时，各 block 按 grid 步长遍历当步的淘汰窗口。全命中或空槽足够时直接退出。窗口内可淘汰项不足时，候选选择再按同样的步长遍历窗口以外的槽。
+
+以下单卡微基准使用 136,448 槽和 21 层。它对比每个 kernel 使用 16、32、64 和 533 个 block。533 是同一份内核代码按整个池大小发射的对照。32 是待真机验证的默认值。
+
+```bash
+env -u TRITON_INTERPRET python benchmark/echo/bench_eviction_grid.py --repeats 50
+```
+
+每种 grid 捕获一次 CUDA Graph，然后分别以 0、64 和 32,768 个待淘汰槽重放，覆盖全命中、2,048 槽窗口和全池窗口。脚本报告三道元数据操作（直方图、淘汰分界和候选选择）合计的每层耗时，单位为微秒，取多次重放的中位数。计数器复位在计时区间之外。端到端吞吐使用下节的 P/D 验收。
+
 ### DeepSeek-V4-Flash-0731 吞吐验收
 
 用同一 P/D 集群、TP=4、prompt、采样参数和计时方式分别跑原生和 ECHO。D 端保留原配置：`top_k=512`、`device_buffer_size=1536`、`host_to_device_ratio=10` 和 `swap_in_block_size=960`。仅 ECHO 组再设置 `echo_pool_size=136448`、`echo_alpha=0.5` 和 `echo_prefetch_fraction=0.01`。两组沿用相同的 Decode 并发上限。每组预热，并为每次运行指定独立的 `bench_serving --output-file`。记录每组的峰值 running 和 retract，以及实际生成的 token 数。

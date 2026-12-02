@@ -17,11 +17,11 @@ def _begin_step(epoch, plan, hist):
 
 
 @triton.jit
-def _bucket(priority, epoch, slot, live):
+def _bucket(priority, now, slot, live):
     # Lazy equivalent of decrementing each resident's priority every step.
     # Bucket 255 excludes current hits, free slots and padding from eviction.
     last = tl.load(priority + slot, live, other=0)
-    age = tl.minimum(tl.load(epoch) - last, 254).to(tl.int32)
+    age = tl.minimum(now - last, 254).to(tl.int32)
     return tl.where((last == 0) | (age == 0), 255, 255 - age)
 
 
@@ -31,8 +31,8 @@ def _window_size(victims, capacity: tl.constexpr):
 
 
 @triton.jit
-def _rotated_slots(epoch, offset, capacity: tl.constexpr):
-    start = ((tl.load(epoch) * 2053) % capacity).to(tl.int32)
+def _rotated_slots(now, offset, capacity: tl.constexpr):
+    start = ((now * 2053) % capacity).to(tl.int32)
     slot = start + offset
     return tl.where(slot >= capacity, slot - capacity, slot)
 
@@ -42,12 +42,18 @@ def _histogram(
     priority, epoch, free_count, plan, hist, capacity: tl.constexpr, BLOCK: tl.constexpr
 ):
     victims = tl.load(plan) - tl.load(free_count)
-    base = tl.program_id(0) * BLOCK
+    first = tl.program_id(0) * BLOCK
+    stride = tl.num_programs(0) * BLOCK
     window = _window_size(victims, capacity)
-    if (victims > 0) & (base < window):
-        offset = base + tl.arange(0, BLOCK)
-        slot = _rotated_slots(epoch, offset, capacity)
-        counts = tl.histogram(_bucket(priority, epoch, slot, offset < window), 256)
+    if (victims > 0) & (first < window):
+        now = tl.load(epoch)
+        counts = tl.full((256,), 0, tl.int32)
+        base = first
+        while base < window:
+            offset = base + tl.arange(0, BLOCK)
+            slot = _rotated_slots(now, offset, capacity)
+            counts += tl.histogram(_bucket(priority, now, slot, offset < window), 256)
+            base += stride
         tl.atomic_add(hist + tl.arange(0, 256), counts, counts > 0, sem="relaxed")
 
 
@@ -88,30 +94,38 @@ def _candidates(
 ):
     victims = tl.load(plan) - tl.load(plan + 5)
     if victims > 0:
-        base = tl.program_id(0) * BLOCK
-        offset = base + tl.arange(0, BLOCK)
+        now = tl.load(epoch)
+        first = tl.program_id(0) * BLOCK
+        stride = tl.num_programs(0) * BLOCK
         window = _window_size(victims, capacity)
         sampled = tl.load(plan + 7)
-        if base < window:
-            slot = _rotated_slots(epoch, offset, capacity)
-            bucket = _bucket(priority, epoch, slot, offset < window)
-            cutoff = tl.load(plan + 1)
+        cutoff = tl.load(plan + 1)
+        below = tl.load(plan + 2)
+        base = first
+        while base < window:
+            offset = base + tl.arange(0, BLOCK)
+            slot = _rotated_slots(now, offset, capacity)
+            bucket = _bucket(priority, now, slot, offset < window)
             _emit_victims(bucket < cutoff, slot, indices, plan + 3, 0, sampled)
             _emit_victims(
                 (bucket == cutoff) & (bucket < 255),
                 slot,
                 indices,
                 plan + 4,
-                tl.load(plan + 2),
+                below,
                 sampled,
             )
+            base += stride
         # If every usable slot in the window is exhausted, cover its disjoint
         # complement. Even an adversarial pattern of protected hits must fit.
-        if (sampled < victims) & (base + BLOCK > window):
-            slot = _rotated_slots(epoch, offset, capacity)
-            live = (offset >= window) & (offset < capacity)
-            bucket = _bucket(priority, epoch, slot, live)
-            _emit_victims(bucket < 255, slot, indices, plan + 8, sampled, victims)
+        if sampled < victims:
+            base = window + first
+            while base < capacity:
+                offset = base + tl.arange(0, BLOCK)
+                slot = _rotated_slots(now, offset, capacity)
+                bucket = _bucket(priority, now, slot, offset < capacity)
+                _emit_victims(bucket < 255, slot, indices, plan + 8, sampled, victims)
+                base += stride
 
 
 @triton.jit
@@ -329,6 +343,9 @@ class EchoCache:
             )
         self.first = allocator.reserve_tail(capacity)
         self.capacity, self.alpha, self.fraction = capacity, alpha, fraction
+        # Both passes are captured once. Only their device-side loop bounds
+        # depend on the misses at replay time.
+        self.eviction_grid = (min(32, triton.cdiv(capacity, 256)),)
         self.c = c
         layers = c.mem_pool_device.layer_num
         slots = c.req_to_host_pool.shape[0]
@@ -514,12 +531,11 @@ class EchoCache:
             k,
             128,
         )
-        blocks = (triton.cdiv(self.capacity, 256),)
-        _histogram[blocks](
+        _histogram[self.eviction_grid](
             priority, epoch, free_count, self.plan, self.hist, self.capacity, 256
         )
         _cutoff[(1,)](self.plan, self.hist, free_count)
-        _candidates[blocks](
+        _candidates[self.eviction_grid](
             priority, epoch, self.indices, self.plan, self.capacity, 256
         )
         self.module.recall(

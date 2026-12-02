@@ -172,9 +172,9 @@ def test_lowest_priority_slots_across_blocks(need):
     indices = torch.full_like(slot, -1)
     plan = ints([need] + [0] * 8)
     hist = ints([0] * 256)
-    echo._histogram[(4,)](stamps, epoch, count, plan, hist, n, 256)
+    echo._histogram[(2,)](stamps, epoch, count, plan, hist, n, 256)
     echo._cutoff[(1,)](plan, hist, count)
-    echo._candidates[(4,)](stamps, epoch, indices, plan, n, 256)
+    echo._candidates[(2,)](stamps, epoch, indices, plan, n, 256)
     take = min(need, free_slots.numel())
     assert count.item() == free_slots.numel() - take
     if take:
@@ -195,20 +195,22 @@ def test_lowest_priority_slots_across_blocks(need):
 @pytest.mark.skipif(
     not (interpreter or on_gpu), reason="requires Triton interpreter or CUDA"
 )
-@pytest.mark.parametrize("available_in_window", [0, 7, 80])
+@pytest.mark.parametrize("available_in_window", [0, 7, 300])
 def test_clock_window_and_protected_spill(available_in_window):
-    # The rotating window wraps at the physical end. Force an overprotected
-    # window and check both the partial and full spill paths.
-    n, now, need, window = 3503, 100, 48, 2048
+    # The rotating window wraps and ends mid-block. Place eligible slots in
+    # the last tiles of each range so both passes must traverse multiple strides.
+    n, now, need = 5593, 100, 277
+    window = 8 * need
     epoch = ints([now]).long()
     stamps = torch.full((n,), now, dtype=torch.int64, device=device)
     rotated = (now * 2053 + torch.arange(n, device=device)) % n
-    stamps[rotated[:available_in_window]] = 1
-    stamps[rotated[window : window + need]] = 2
+    stamps[rotated[window - available_in_window : window]] = 1
+    stamps[rotated[-need:]] = 2
     plan, hist, free_count = ints([need] + [0] * 8), ints([0] * 256), ints([0])
     indices = ints([-1] * n)
-    grid = ((n + 255) // 256,)
+    grid = (2,)
     echo._histogram[grid](stamps, epoch, free_count, plan, hist, n, 256)
+    assert hist[:255].sum().item() == available_in_window
     echo._cutoff[(1,)](plan, hist, free_count)
     echo._candidates[grid](stamps, epoch, indices, plan, n, 256)
     chosen = indices[:need].long()
@@ -216,6 +218,34 @@ def test_clock_window_and_protected_spill(available_in_window):
     assert (chosen >= 0).all() and (indices[need:] == -1).all()
     assert (stamps[chosen] == 1).sum().item() == min(need, available_in_window)
     assert (stamps[chosen] == 2).sum().item() == max(0, need - available_in_window)
+
+
+@pytest.mark.skipif(
+    not (interpreter or on_gpu), reason="requires Triton interpreter or CUDA"
+)
+@pytest.mark.parametrize("blocks", [16, 32, 64])
+def test_eviction_grid_covers_large_window(blocks):
+    # Larger than 64 tiles, including a partial final tile and cutoff ties.
+    n, now, need = 18_401, 400, 8192
+    slot = torch.arange(n, device=device)
+    stamps = 1 + slot % now
+    epoch = ints([now]).long()
+    plan, hist, count = ints([need] + [0] * 8), ints([0] * 256), ints([0])
+    indices = torch.full((n,), -1, dtype=torch.int32, device=device)
+    echo._histogram[(blocks,)](stamps, epoch, count, plan, hist, n, 256)
+    echo._cutoff[(1,)](plan, hist, count)
+    echo._candidates[(blocks,)](stamps, epoch, indices, plan, n, 256)
+    ages = (now - stamps).clamp(max=254)
+    expected = ages[ages > 0]
+    torch.testing.assert_close(
+        hist[:255].long(), torch.bincount(255 - expected, minlength=255)
+    )
+    chosen = indices[:need].long()
+    assert (chosen >= 0).all() and chosen.unique().numel() == need
+    assert (indices[need:] == -1).all()
+    torch.testing.assert_close(
+        ages[chosen].sort(descending=True).values, expected.topk(need).values
+    )
 
 
 @pytest.mark.skipif(
