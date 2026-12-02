@@ -1383,7 +1383,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             if coordinator is not None and forward_batch.forward_mode.is_decode()
             else None
         )
-        if echo is not None:
+        if echo is not None and echo.prefetch_enabled:
             logits = echo.scores(
                 layer_id,
                 q_fp8[:B],
@@ -1465,7 +1465,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # NOTE(dark): logits should be cleaned in topk_transform
         self._mask_init_and_local_tokens(logits, seqlens_32)
         topk_result = metadata.topk_transform(logits, self.index_topk)
-        if echo is not None:
+        if echo is not None and echo.prefetch_enabled:
             echo.observe(
                 layer_id,
                 logits,

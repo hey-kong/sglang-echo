@@ -1081,7 +1081,7 @@ class C4IndexerBackendMixin:
             )
 
             echo = hisparse_coordinator.echo if hisparse_decode else None
-            if echo is not None:
+            if echo is not None and echo.prefetch_enabled:
                 echo_layer = token_to_kv_pool.layer_mapping[
                     c4_indexer.layer_id
                 ].compress_layer_id
@@ -1093,7 +1093,7 @@ class C4IndexerBackendMixin:
                 topk_plan: Optional[torch.Tensor] = None,
             ) -> None:
                 row_q = (q[0][rows], q[1][rows]) if isinstance(q, tuple) else q[rows]
-                if echo is not None:
+                if echo is not None and echo.prefetch_enabled:
                     # Keep the native row chunking and exact C4 Top-k plan.
                     logits = echo.scores(
                         echo_layer,
@@ -1118,7 +1118,7 @@ class C4IndexerBackendMixin:
                         False,
                     )
                 run_topk_transform(rows, logits, topk_plan)
-                if echo is not None:
+                if echo is not None and echo.prefetch_enabled:
                     echo.observe(
                         echo_layer,
                         logits,
