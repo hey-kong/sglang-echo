@@ -667,6 +667,32 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
                 )
                 self.assertEqual(queue.queue, [] if admitted else [req])
 
+    def test_echo_rebootstrap_uses_original_admission_budget(self):
+        recovering = self._new_decode_req("recovering", 0)
+        recovering.is_rebootstrap = True
+        recovering.req.pd_rebootstrap_in_progress = True
+        recovering.req.origin_input_ids = range(960)
+        recovering.req.output_ids = list(range(64))
+        fresh = self._new_decode_req("fresh", 1)
+        fresh.req.origin_input_ids = range(1024)
+        queue = self._new_hisparse_queue(
+            [recovering, fresh], available=65536, pending=1
+        )
+        queue.scheduler.hisparse_coordinator.echo = object()
+        queue.num_reserved_decode_tokens = 512
+        logical = SimpleNamespace(
+            size_full=65536, page_size=64, available_size=MagicMock(return_value=1984)
+        )
+        queue.token_to_kv_pool_allocator.logical_attn_allocator = logical
+
+        # 1024 input slots plus two 512-token reservations need 2048 free.
+        self.assertEqual(queue.pop_preallocated(), ([], []))
+        self.assertEqual(queue.queue, [recovering, fresh])
+        # 4288 - 1024 leaves less than the 3328-slot watermark.
+        logical.available_size.return_value = 4288
+        self.assertEqual(queue.pop_preallocated(), ([recovering], []))
+        self.assertEqual(queue.queue, [fresh])
+
     def test_echo_full_watermark_prices_prefix_and_unlocks_on_deferral(self):
         req = self._new_decode_req("head", 0)
         req.req.origin_input_ids = range(1153)

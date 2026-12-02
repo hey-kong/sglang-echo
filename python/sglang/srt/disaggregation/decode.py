@@ -1602,6 +1602,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 swa_allocatable_tokens=swa_allocatable_tokens,
             ) or (
                 echo_enabled
+                and not decode_req.is_rebootstrap
                 and self._echo_full_watermark_blocks(
                     required_alloc_tokens, num_device_preallocated
                 )
