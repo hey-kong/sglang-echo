@@ -1,6 +1,8 @@
 """Graph-capturable metadata passes for the layer-shared ECHO decode cache."""
 
 import math
+from functools import cache
+from pathlib import Path
 
 import torch
 import triton
@@ -350,6 +352,21 @@ def _observe(
         tl.store(last_exact + req, kth, valid_kth)
 
 
+@cache
+def _sm90_paged_indexer(heads):
+    import deep_gemm
+
+    from sglang.kernels.jit.utils import load_jit
+
+    return load_jit(
+        "echo_sm90_paged_mqa",
+        str(heads),
+        cuda_files=["kvcacheio/echo_paged_indexer.cuh"],
+        cuda_wrappers=[("scores", f"sglang::echo::launch_sm90_scores<{heads}>")],
+        extra_include_paths=[str(Path(deep_gemm.__file__).parent / "include")],
+    )
+
+
 class EchoCache:
     def __init__(
         self,
@@ -488,7 +505,20 @@ class EchoCache:
             c.item_size_bytes,
         )
 
-    def scores(self, layer, q, keys, weights, lens, pages, reqs, width, offset=0):
+    def scores(
+        self,
+        layer,
+        q,
+        keys,
+        weights,
+        lens,
+        pages,
+        reqs,
+        width,
+        offset=0,
+        *,
+        sm90_schedule=None,
+    ):
         if (
             q.dtype != torch.float8_e4m3fn
             or q.shape[-1] != 128
@@ -515,6 +545,51 @@ class EchoCache:
             raise ValueError(
                 "ECHO indexer batch metadata does not match the query rows"
             )
+        if sm90_schedule is not None:
+            heads = q.shape[-2]
+            if (
+                heads not in (32, 64)
+                or q.shape != (rows, 1, heads, 128)
+                or not q.is_contiguous()
+                or keys.dtype != torch.uint8
+                or keys.stride(1) != 132
+                or weights.shape != (rows, heads)
+                or lens.dtype != torch.int32
+                or lens.shape != (rows, 1)
+                or not lens.is_contiguous()
+                or sm90_schedule.dtype != torch.int32
+                or sm90_schedule.ndim != 2
+                or sm90_schedule.shape[0] < 2
+                or sm90_schedule.shape[1] != 2
+                or not sm90_schedule.is_contiguous()
+                or offset < 0
+            ):
+                raise ValueError("Invalid SM90 DeepGEMM single-step paged MQA layout")
+            # The native kernel stores whole 256-position splits, including
+            # the tail. Top-k uses the logical width and per-row valid lens.
+            stride = triton.cdiv(width, 256) * 256
+            logits = torch.empty((rows, stride), dtype=torch.float32, device=q.device)[
+                :, :width
+            ]
+            if rows and width:
+                _sm90_paged_indexer(heads).scores(
+                    q,
+                    keys,
+                    weights,
+                    lens,
+                    pages,
+                    sm90_schedule,
+                    logits,
+                    reqs,
+                    self.ema[layer],
+                    self.last_exact[layer] if self.last_exact is not None else None,
+                    self.budgets,
+                    self.fraction,
+                    offset,
+                    *self._args(layer),
+                )
+            return logits
+
         logits = torch.empty((rows, width), dtype=torch.float32, device=q.device)
         if not rows or not width:
             return logits
