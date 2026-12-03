@@ -570,6 +570,40 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
 
     cache.latest[1:] = -1
     if sm90_heads:
+        # Seed real staging records: row 0 is already full and row 1 has one
+        # ticket left when the same scoring graph is entered. With one CTA
+        # this crosses rows; with the native SM count CTAs race for the ticket.
+        cache.kth_scores.fill_(-1e9)
+        score(slice(0, 1))
+        fraction = cache.fraction
+        cache.fraction = (k - 1) / n
+        score(slice(1, 2))
+        cache.fraction = fraction
+        assert cache.budgets.tolist() == [k, k - 1]
+        staged = cache.stage_hosts.view(2, k)
+        before = staged.clone()
+        budget_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(budget_graph):
+            bypass_logits = score()
+        # Second replay starts with both rows full. Poison the graph output
+        # on each replay to catch a bypass that also skips the logits stores.
+        for _ in range(2):
+            bypass_logits.fill_(float("nan"))
+            budget_graph.replay()
+            assert torch.equal(bypass_logits, native)
+            assert cache.budgets.tolist() == [k, k]
+            assert torch.equal(staged[0], before[0])
+            assert torch.equal(staged[1, :-1], before[1, :-1])
+            assert staged[1].unique().numel() == k
+        selected = native.topk(k).indices.int()
+        locs = cache.recall(0, reqs, lens, selected).cpu().long()
+        ids = selected.cpu().long() + torch.arange(2)[:, None] * n
+        torch.testing.assert_close(payload(dst.cpu(), locs), payload(src, ids))
+        for req in (1, 2):
+            cache.release(req, host_map[req])
+        cache.latest[1:] = -1
+        cache.transfer_counts.zero_()
+
         # Only a few specific native logits clear the threshold. Mask the
         # highest position as unbacked and the other request as graph padding.
         best = native[0].topk(k + 1)
