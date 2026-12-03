@@ -629,13 +629,13 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         req = self._new_decode_req("head", 0)
         req.req.origin_input_ids = range(1024)
         for echo, owner, free, admitted in (
-            (True, "running", 4352, True),  # Exactly 3328 slots left.
-            (True, "running", 4288, False),
-            (True, "waiting", 4288, False),
-            (True, "prebuilt", 4288, False),
-            (True, "host", 4288, True),  # No device request yet.
+            (True, "running", 7616, True),  # Exactly 6592 slots (103 pages) left.
+            (True, "running", 7552, False),  # One page below the 10% reserve.
+            (True, "waiting", 7552, False),
+            (True, "prebuilt", 7552, False),
+            (True, "host", 7552, True),  # No device request yet.
             (True, "host", 1024, False),  # Original 512-token reserve still applies.
-            (False, "running", 4288, True),
+            (False, "running", 7552, True),
         ):
             with self.subTest(echo=echo, owner=owner, free=free):
                 queue = self._new_hisparse_queue([req], available=65536)
@@ -688,8 +688,8 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         # 1024 input slots plus two 512-token reservations need 2048 free.
         self.assertEqual(queue.pop_preallocated(), ([], []))
         self.assertEqual(queue.queue, [recovering, fresh])
-        # 4288 - 1024 leaves less than the 3328-slot watermark.
-        logical.available_size.return_value = 4288
+        # 7552 - 1024 leaves one page less than the 6592-slot reserve.
+        logical.available_size.return_value = 7552
         self.assertEqual(queue.pop_preallocated(), ([recovering], []))
         self.assertEqual(queue.queue, [fresh])
 
@@ -699,7 +699,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         queue = self._new_hisparse_queue([req], available=65536, pending=1)
         queue.scheduler.hisparse_coordinator.echo = object()
         queue.token_to_kv_pool_allocator.logical_attn_allocator = SimpleNamespace(
-            size_full=65536, page_size=64, available_size=lambda: 4352
+            size_full=65536, page_size=64, available_size=lambda: 7616
         )
 
         def match(prefix):
@@ -723,7 +723,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
             queue.tree_cache.unlock.assert_called_once_with(lock)
             self.assertIsNone(req.req.lock)
             queue._pre_alloc.assert_not_called()
-            # A 3-page hit leaves exactly the 52-page reserve.
+            # A 3-page hit leaves exactly the 103-page reserve.
             queue._match_prefix_and_lock.return_value = match(192)
             self.assertEqual(queue.pop_preallocated(), ([req], []))
 
