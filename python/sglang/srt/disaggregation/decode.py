@@ -148,7 +148,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
 
 CLIP_MAX_NEW_TOKEN = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
-_ECHO_FULL_HEADROOM_PERCENT = 5
+_ECHO_FULL_HEADROOM_PERCENT = 10
 
 
 def _bootstrap_addr(req: Req) -> str:
