@@ -30,7 +30,7 @@
 
 - 每层用预分配的空闲槽栈、最近访问步数和 Host ↔ GPU 双向映射管理共享池。精确 Top-k 先保护整个 batch 的命中槽，将不同的缺失 Host ID 压紧写入召回清单。全命中或空槽充足时跳过驻留槽扫描。需要淘汰时，在轮转窗口内按最近访问时间分桶，优先淘汰最久未命中的槽。窗口大小为池大小与 `max(2048, 8 × 所需淘汰数)` 的较小值。窗口内可淘汰项不足时从其余未受保护的槽补齐。请求结束时逐层归还驻留槽。
 - 每个执行 Indexer 的层按请求保存第 k 大分数的 EMA。首次拿到完整的 k 个有效分数后初始化。DeepSeek-V4 C4 默认同时保存最近一次有效的精确第 k 大分数，下一步用它与 EMA 的较大值作为阈值。GLM 继续使用 EMA。分数严格大于阈值的缺失项可进入临时 GPU 缓冲，每行实际预取量最多为 `min(index_topk, floor(有效索引长度 × echo_prefetch_fraction))`。精确 Top-k 完成后，从暂存区或 Host 补齐必要 KV，丢弃未入选的预测。阈值偏低会增加传输，错误候选不会挤出共享池中原有的 KV。
-- Hopper（H20/H100/H200）上，DeepSeek-V4 C4 单步 FP8 decode 默认使用 DeepGEMM。开启预取时，SGLang JIT 使用已安装的 `sgl-deep-gemm==0.2.3.post2` 头文件编译其 SM90 paged MQA 打分核的融合版本。原生调度按 256 个 KV 位置分工，四个计算 warpgroup 各处理一个 64-token 页。一次跨 lane 归约完成后，计算 warp 将最终分数同时写入原生 logits 和四级共享缓冲。每个计算 warpgroup 配一个预取 warp，按有效行长、阈值和剩余预算，通过映射的 Host 内存把缺失的 C4 KV 写入 staging。随后仍对原生布局的 logits 执行精确 Top-k 和召回。显式选择其他 Hopper 打分后端时沿用所选后端，直接按需召回。
+- Hopper（H20/H100/H200）上，DeepSeek-V4 C4 单步 FP8 decode 默认使用 DeepGEMM。开启预取时，SGLang JIT 使用已安装的 `sgl-deep-gemm==0.2.3.post2` 头文件编译其 SM90 paged MQA 打分核的融合版本。原生调度按 256 个 KV 位置分工，四个计算 warpgroup 各处理一个 64-token 页。每页完成跨 lane 归约后，计算 warp 始终写出精确 logits。一个计算 warpgroup 由一个 lane 读取当前请求的预算计数，四个 warp 共用这个决定。有余额时将页标识和分数放入四级共享缓冲；首次观察到预算用尽后，该组跳过该请求后续页的交接，切换请求时重新判断。预取 warp 依次消费已交接的页，按阈值筛选缺失 KV，从映射的 Host 内存搬入 staging。多个 CTA 同时争用最后的名额时，已交接页沿用原子领票上限。随后仍对原生布局的 logits 执行精确 Top-k 和召回。显式选择其他 Hopper 打分后端时沿用所选后端，直接按需召回。
 - GLM 和其他已支持架构上的融合预取沿用 16-token 分块的 FP8 MMA 实现，其归约顺序可能影响接近并列的分数。所有架构在预取比例为 0 时均使用模型原生 paged Indexer，继续使用逐层共享池和精确召回。
 - GLM 的 IndexShare 层复用模型传来的精确索引，在本层的 KV 池中完成召回。DeepSeek-V4 仅对 C4 KV 工作集执行上述流程，沿用 HiSparse 的独立 Indexer K、SWA 和 C128 路径。
 

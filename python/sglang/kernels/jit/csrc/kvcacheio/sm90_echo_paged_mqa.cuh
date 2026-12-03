@@ -169,21 +169,18 @@ void sm90_echo_fp8_paged_mqa_logits(const __grid_constant__ sglang::echo::ScoreP
     // Wait for primary kernel completion
     cudaGridDependencySynchronize();
 
+    // Only admitted pages enter the score ring. A consumer follows that
+    // stream, so it cannot independently skip a page its producers admitted.
+    if (threadIdx.x >= kNumMathThreads + kNumTMAThreads) {
+        cutlass::arch::warpgroup_reg_dealloc<64>();
+        rings[kv_group_idx].consume(prefetch, context_lens);
+        return;
+    }
+
     // Scheduler
     auto scheduler = sched::SM90PagedMQALogitsScheduler<kNextN, kIsContextLens2D, kIsVarlen, BLOCK_KV, kNumMathWarpGroups, 1>(
         blockIdx.x, batch_size, context_lens, schedule_meta, indices);
     DG_STATIC_ASSERT(SPLIT_KV % BLOCK_KV == 0, "Unaligned SPLIT_KV");
-
-    // Each additional warp follows its math warpgroup's native schedule.
-    if (threadIdx.x >= kNumMathThreads + kNumTMAThreads) {
-        cutlass::arch::warpgroup_reg_dealloc<64>();
-        uint32_t row, page, num_pages, step = 0;
-        while (scheduler.fetch_next_task(row, page, num_pages)) {
-            rings[kv_group_idx].consume(step++, prefetch, row,
-                                        (page + kv_group_idx) * BLOCK_KV, context_lens[row]);
-        }
-        return;
-    }
 
     // Q and KV pipeline
     const auto get_q_pipeline = [=](const uint32_t& q_iter_idx) -> cute::tuple<uint32_t, uint32_t> {
@@ -272,10 +269,19 @@ void sm90_echo_fp8_paged_mqa_logits(const __grid_constant__ sglang::echo::ScoreP
         uint32_t q_idx = batch_size, kv_idx;
         uint32_t next_q_idx, next_kv_idx, next_num_kv;
         uint32_t q_stage_idx, q_phase;
+        uint32_t score_step = 0;
+        int row_limit = 0;
+        bool handoff = false;
 
         while (scheduler.fetch_next_task(next_q_idx, next_kv_idx, next_num_kv)) {
             // Current Q changes
             if (q_idx != next_q_idx) {
+                handoff = true;
+                // Only the voting lane needs the limit. Padded graph rows
+                // can extend past the budget array and never get a ticket.
+                if (threadIdx.x % 128 == 0)
+                    row_limit = prefetch.row_offset + next_q_idx < *prefetch.pool.real_rows
+                              ? prefetch.limit(context_lens[next_q_idx]) : 0;
                 // Release Last Q empty
                 if (q_iter_idx > 0)
                     empty_q_barriers[(q_iter_idx - 1) % kNumQStages]->arrive();
@@ -372,9 +378,18 @@ void sm90_echo_fp8_paged_mqa_logits(const __grid_constant__ sglang::echo::ScoreP
                 // NOTES: we have redundant writes here, consider more carefully
                 logits[kv_offset + i * static_cast<uint64_t>(logits_stride) + v_0_offset] = static_cast<logits_dtype_t>(v_0);
                 logits[kv_offset + i * static_cast<uint64_t>(logits_stride) + v_1_offset] = static_cast<logits_dtype_t>(v_1);
-                rings[kv_group_idx].produce(kv_iter_idx - 1, warp_idx % 4, lane_idx, v_0, v_1);
+                // Budget use is monotone within this row's scoring launch.
+                // After a negative vote, skip even the vote on its suffix.
+                if (handoff) {
+                    handoff = prefetch.handoff_page(kv_group_idx, q_idx, row_limit);
+                    if (handoff)
+                        rings[kv_group_idx].produce(score_step++, warp_idx % 4, lane_idx, q_idx,
+                                                    (kv_idx + kv_group_idx) * BLOCK_KV, v_0, v_1);
+                }
             }
         }
+        if (warp_idx % 4 == 0)
+            rings[kv_group_idx].finish(score_step);
     }
 }
 
