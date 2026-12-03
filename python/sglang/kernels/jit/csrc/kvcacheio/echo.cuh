@@ -107,9 +107,9 @@ __device__ void copy_record(char* dst, int target, const char* src, int source, 
 }
 
 // Claim all absent candidates in a score tile in parallel. Only successful
-// claims contend for the per-row budget, once per warp rather than per token.
+// claims reserve physical staging slots, once per warp rather than per token.
 template <bool C4>
-__device__ void prefetch_tile(Pool p, int row, int req, int pos, unsigned candidates, int* budget, int limit) {
+__device__ void prefetch_tile(Pool p, int row, int req, int pos, unsigned candidates, int* stage_count) {
   int lane = threadIdx.x % 32;
   bool candidate = (candidates >> lane) & 1u;
   int host_id = candidate ? p.hosts[int64_t(req) * p.host_stride + pos + lane] : -1;
@@ -118,10 +118,10 @@ __device__ void prefetch_tile(Pool p, int row, int req, int pos, unsigned candid
   if (!claims) return;
   int start = 0;
   if (lane == 0) {
-    start = atomicAdd(budget, 0);
-    while (start < limit) {
-      int next = start + min(__popc(claims), limit - start);
-      int old = atomicCAS(budget, start, next);
+    start = atomicAdd(stage_count, 0);
+    while (start < p.stage_width) {
+      int next = start + min(__popc(claims), p.stage_width - start);
+      int old = atomicCAS(stage_count, start, next);
       if (old == start) break;
       start = old;
     }
@@ -130,7 +130,7 @@ __device__ void prefetch_tile(Pool p, int row, int req, int pos, unsigned candid
   int ticket = start + __popc(claims & ((1u << lane) - 1));
   int stage = -1;
   if (claimed) {
-    if (ticket < limit) {
+    if (ticket < p.stage_width) {
       stage = row * p.stage_width + ticket;
       p.stage_hosts[stage] = host_id;
     }
@@ -257,8 +257,7 @@ __global__ void indexer(
     IndexVector lens,
     const float* ema,
     const float* last_exact,
-    int* budgets,
-    double fraction,
+    int* stage_counts,
     float* out,
     int width,
     int row_offset) {
@@ -287,11 +286,11 @@ __global__ void indexer(
   }
   if (threadIdx.x < PStages) s_ready[threadIdx.x] = 0;
   __syncthreads();
-  int limit = 0, newest = -2;
+  int newest = -2;
+  bool staging_full = false;
   float threshold = 0;
   if constexpr (Fuse) {
     if (warp == 2) {
-      limit = min(p.stage_width, int(double(len) * fraction));
       newest = p.latest[req];
       threshold = ema[req];
       if constexpr (C4) {
@@ -370,18 +369,18 @@ __global__ void indexer(
       if constexpr (Fuse) publish(s_ready[ps], 2 * (n / PStages) + 1);
     } else if constexpr (Fuse) {
       await_stage(s_ready[ps], 2 * (n / PStages) + 1);
-      // Once the shared row budget has been exhausted, drain the ring without
+      // Once the staging row is full, drain the ring without
       // looking up host IDs or contending for their slot claims.
-      bool candidate = limit > 0 && newest != -2 && lane < T && pos + lane < len && pos + lane != newest &&
+      bool candidate = !staging_full && newest != -2 && lane < T && pos + lane < len && pos + lane != newest &&
                        scores[ps][lane] > threshold;
       unsigned mask = __ballot_sync(0xffffffff, candidate);
       publish(s_ready[ps], 2 * (n / PStages) + 2);
       if (mask) {
-        int used = lane == 0 ? atomicAdd(budgets + global_row, 0) : 0;
-        if (__shfl_sync(0xffffffff, used, 0) >= limit) {
-          limit = 0;  // monotonically exhausted until this layer's recall
+        int used = lane == 0 ? atomicAdd(stage_counts + global_row, 0) : 0;
+        if (__shfl_sync(0xffffffff, used, 0) >= p.stage_width) {
+          staging_full = true;  // the row is reclaimed after exact recall
         } else {
-          prefetch_tile<C4>(p, global_row, req, pos, mask, budgets + global_row, limit);
+          prefetch_tile<C4>(p, global_row, req, pos, mask, stage_counts + global_row);
         }
       }
     }
@@ -398,8 +397,8 @@ void launch_indexer(
     View lens,
     View ema,
     tvm::ffi::Optional<View> last_exact,
-    View budgets,
-    double fraction,
+    View stage_counts,
+    bool prefetch_enabled,
     View out,
     int row_offset,
     View rev,
@@ -443,8 +442,8 @@ void launch_indexer(
   // Populate multiple CTAs per SM for small batches. Large batches also
   // split long rows: a single compute warp should not walk the entire row.
   int splits = std::min(tiles, std::max((4 * sms + rows - 1) / rows, std::min(32, (tiles + 15) / 16)));
-  host::LaunchKernel(dim3(splits, rows), fraction > 0 ? 96 : 64, query.device(), heads * 128)(
-      fraction > 0 ? indexer<C4, true> : indexer<C4, false>,
+  host::LaunchKernel(dim3(splits, rows), prefetch_enabled ? 96 : 64, query.device(), heads * 128)(
+      prefetch_enabled ? indexer<C4, true> : indexer<C4, false>,
       p,
       ptr<uint8_t>(query),
       query.strides()[0],
@@ -459,8 +458,7 @@ void launch_indexer(
       indices(lens),
       ptr<float>(ema),
       last_exact.has_value() ? ptr<float>(last_exact.value()) : nullptr,
-      ptr<int>(budgets),
-      fraction,
+      ptr<int>(stage_counts),
       ptr<float>(out),
       width,
       row_offset);

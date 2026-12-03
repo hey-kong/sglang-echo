@@ -15,28 +15,30 @@
 --disable-radix-cache \
 --enable-hisparse \
 --max-running-requests 8 \
---hisparse-config '{"host_to_device_ratio":2,"echo_pool_size":32768,"echo_alpha":0.5,"echo_prefetch_fraction":0.01}'
+--hisparse-config '{"host_to_device_ratio":2,"echo_pool_size":32768,"echo_alpha":0.5,"echo_prefetch_enabled":true}'
 ```
 
 | 实验组 | Decode 配置 |
 | --- | --- |
 | 原生 HiSparse | 移除全部 `echo_*`，按原有工作集设置 `device_buffer_size`。记录 GLM 原生 IndexShare 预取是否启用 |
-| ECHO 共享池，仅按需召回 | 保留 `echo_pool_size`，将 `echo_prefetch_fraction` 设为 0 |
-| ECHO 共享池和融合预取 | 使用同一池大小，设置非零 `echo_prefetch_fraction` |
+| ECHO 共享池，仅按需召回 | 保留 `echo_pool_size`，设置 `"echo_prefetch_enabled": false` |
+| ECHO 共享池和融合预取 | 使用同一池大小，省略开关或设置 `"echo_prefetch_enabled": true` |
 
-`echo_pool_size` 是每层共享的物理 token 槽数。C4 以**压缩后的 token** 计数。取值须按设备页对齐，并覆盖每个 worker 的最大同时解码请求数乘模型的 `index_topk`。设备池还要有空间容纳每个已接纳请求的一页新 KV 写入区，以及该部署的预填充工作区。做等显存比较时，将这些页、逐层元数据、跨层复用的预取暂存区和原生 HiSparse 的工作集一并计入。暂存区约为并发上限 × 单请求最大预取槽数 × 单条 KV 字节数，单请求预取槽数最多为模型的 `index_topk`，C4 还需按物理页对齐。论文图 7 使用 α=0.5，§5.3 给出预算与上下文长度成正比的关系。比例 0.01 是本移植的实验默认值。
+`echo_pool_size` 是每层共享的物理 token 槽数。C4 以**压缩后的 token** 计数。取值须按设备页对齐，并覆盖每个 worker 的最大同时解码请求数乘模型的 `index_topk`。设备池还要有空间容纳每个已接纳请求的一页新 KV 写入区，以及该部署的预填充工作区。做等显存比较时，将这些页、逐层元数据、跨层复用的预取暂存区和原生 HiSparse 的工作集一并计入。开启预取时，C4 为每个 batch 行分配一页、各层依次复用。每页含 64 个压缩 KV 槽，显存为并发上限乘以 C4 设备页的实际字节数（含对齐）；64 是本移植的首版容量选择。GLM MLA 每行按模型的 `index_topk` 分配暂存槽。论文图 7 使用 α=0.5，本移植沿用这一平滑系数。
+
+升级配置时，原先的 `echo_prefetch_fraction=0` 应替换为 JSON 布尔值 `"echo_prefetch_enabled": false`。原先启用预取的实验可删除旧键。服务启动时会拒绝含旧键的配置并提示迁移。
 
 ## 实现与测量
 
 - 每层用预分配的空闲槽栈、最近访问步数和 Host ↔ GPU 双向映射管理共享池。精确 Top-k 先保护整个 batch 的命中槽，将不同的缺失 Host ID 压紧写入召回清单。全命中或空槽充足时跳过驻留槽扫描。需要淘汰时，在轮转窗口内按最近访问时间分桶，优先淘汰最久未命中的槽。窗口大小为池大小与 `max(2048, 8 × 所需淘汰数)` 的较小值。窗口内可淘汰项不足时从其余未受保护的槽补齐。请求结束时逐层归还驻留槽。
-- 每个执行 Indexer 的层按请求保存第 k 大分数的 EMA。首次拿到完整的 k 个有效分数后初始化。DeepSeek-V4 C4 默认同时保存最近一次有效的精确第 k 大分数，下一步用它与 EMA 的较大值作为阈值。GLM 继续使用 EMA。分数严格大于阈值的缺失项可进入临时 GPU 缓冲，每行实际预取量最多为 `min(index_topk, floor(有效索引长度 × echo_prefetch_fraction))`。精确 Top-k 完成后，从暂存区或 Host 补齐必要 KV，丢弃未入选的预测。阈值偏低会增加传输，错误候选不会挤出共享池中原有的 KV。
-- Hopper（H20/H100/H200）上，DeepSeek-V4 C4 单步 FP8 decode 默认使用 DeepGEMM。开启预取时，SGLang JIT 使用已安装的 `sgl-deep-gemm==0.2.3.post2` 头文件编译其 SM90 paged MQA 打分核的融合版本。原生调度按 256 个 KV 位置分工，四个计算 warpgroup 各处理一个 64-token 页。每页完成跨 lane 归约后，计算 warp 始终写出精确 logits。一个计算 warpgroup 由一个 lane 读取当前请求的预算计数，四个 warp 共用这个决定。有余额时将页标识和分数放入四级共享缓冲；首次观察到预算用尽后，该组跳过该请求后续页的交接，切换请求时重新判断。预取 warp 依次消费已交接的页，按阈值筛选缺失 KV，从映射的 Host 内存搬入 staging。多个 CTA 同时争用最后的名额时，已交接页沿用原子领票上限。随后仍对原生布局的 logits 执行精确 Top-k 和召回。显式选择其他 Hopper 打分后端时沿用所选后端，直接按需召回。
-- GLM 和其他已支持架构上的融合预取沿用 16-token 分块的 FP8 MMA 实现，其归约顺序可能影响接近并列的分数。所有架构在预取比例为 0 时均使用模型原生 paged Indexer，继续使用逐层共享池和精确召回。
+- 每个执行 Indexer 的层按请求保存第 k 大分数的 EMA。首次拿到完整的 k 个有效分数后初始化。DeepSeek-V4 C4 默认同时保存最近一次有效的精确第 k 大分数，下一步用它与 EMA 的较大值作为阈值。GLM 继续使用 EMA。分数严格大于阈值的缺失项可进入临时 GPU 缓冲，同一行的多个 CTA 通过原子操作领取实际暂存槽，最多占满本行的物理容量。精确 Top-k 完成后，从暂存区或 Host 补齐必要 KV，丢弃未入选的预测。阈值偏低会增加传输，错误候选不会挤出共享池中原有的 KV。
+- Hopper（H20/H100/H200）上，DeepSeek-V4 C4 单步 FP8 decode 默认使用 DeepGEMM。开启预取时，SGLang JIT 使用已安装的 `sgl-deep-gemm==0.2.3.post2` 头文件编译其 SM90 paged MQA 打分核的融合版本。原生调度按 256 个 KV 位置分工，四个计算 warpgroup 各处理一个 64-token 页。每页完成跨 lane 归约后，计算 warp 始终写出精确 logits。四个计算 warp 共用一次提交决定。暂存行有空槽且四级分数队列的下一格已释放时才提交本页。队列忙时直接计算下一页并重试。暂存行满时跳过该请求后续页的交接，切换请求后重新判断。预取 warp 取出分数即释放队列格，之后的 KV 搬运可与后续页打分重叠。KV 暂存槽在本层精确召回和清理后回收。打分端在结束时发布最终提交页数，预取 warp 消费完这些页后退出。随后仍对原生布局的 logits 执行精确 Top-k 和召回。显式选择其他 Hopper 打分后端时沿用所选后端，直接按需召回。
+- GLM 和其他已支持架构上的融合预取沿用 16-token 分块的 FP8 MMA 实现，其归约顺序可能影响接近并列的分数。所有架构在关闭预取时均使用模型原生 paged Indexer，继续使用逐层共享池和精确召回。
 - GLM 的 IndexShare 层复用模型传来的精确索引，在本层的 KV 池中完成召回。DeepSeek-V4 仅对 C4 KV 工作集执行上述流程，沿用 HiSparse 的独立 Indexer K、SWA 和 C128 路径。
 
 ## 验证
 
-在仓库根目录运行。CPU 检查用 Triton 解释器执行元数据核。GPU 测试用真实的映射 Host 内存、随机重排的索引页和多请求执行融合打分，检查预算与无预取打分一致性，并在 CUDA Graph 重放后按字节比较召回的 KV。C4 的 value 与 scale 分区分别参与比较。Hopper 用例另对 32 头和 64 头直接调用原版 DeepGEMM，逐元素比较有效 logits 和精确 Top-k，并覆盖非整页行长、分块预算、未备份位置及 CUDA Graph 填充行。
+在仓库根目录运行。CPU 检查用 Triton 解释器执行元数据核。GPU 测试用真实的映射 Host 内存、随机重排的索引页和多请求执行融合打分，检查暂存占用及与关闭预取时的打分一致性，并在 CUDA Graph 重放后按字节比较召回的 KV。C4 的 value 与 scale 分区分别参与比较。Hopper 用例另对 32 头和 64 头直接调用原版 DeepGEMM，逐元素比较有效 logits 和精确 Top-k，并覆盖非整页行长、分块行的暂存容量、未备份位置及 CUDA Graph 填充行。
 
 ```bash
 TRITON_INTERPRET=1 python -m pytest -c /dev/null -q test/manual/kernels/test_echo_cache.py
@@ -60,6 +62,8 @@ env -u TRITON_INTERPRET python benchmark/echo/bench_eviction_grid.py --repeats 5
 
 ### DeepSeek-V4-Flash-0731 吞吐验收
 
+本次提交方式的性能对照使用同一套 ECHO 逐层共享池，仅切换 `echo_prefetch_enabled`。已报告的 H100 关闭预取吞吐为 **2977.205 tok/s**，PR #6 开启预取为 **2849.540 tok/s**，低约 4.29%。复测时沿用这两次的负载、容量、95% FULL 准入水位和计时方式。下表的原生 HiSparse 数字用于独立的缓存方案对照。
+
 要同时测 C4 KV 搬运量，在 D 端的 `--hisparse-config` 中加入 `"echo_transfer_stats": true`。给 Python `bench_serving` 命令追加 `--echo-transfer-stats-url http://127.0.0.1:32072`，地址指向本次负载独占的 Decode 实例。客户端在预热后、计时前清零，在计时结束后读取一次。结果打印到终端并写入结果 JSONL 的 `echo_transfer_stats` 字段。自定义压测程序也可在相同边界分别 POST 到 D 端的 `/echo_transfer_stats/reset` 和 `/echo_transfer_stats/read`。
 
 GPU 按 C4 层用 64 位整数累计实际预取条数 P、清理掉的预取条数 W、精确 Top-k 的唯一缺失条数 M。`echo_transfer_stats.per_layer` 中每项包含 `c4_layer_id`、`p`、`w` 和 `m`，按 C4 缓存池从 0 开始的 `compress_layer_id` 排列，零搬运的层也会列出。各 GPU 对应层的物理传输相加，TP 多个 rank 分别搬运同一条 KV 时，各计一笔。顶层 `p`、`w`、`m` 分别是各层计数之和，并用于计算以下三项。
@@ -72,9 +76,9 @@ GPU 按 C4 层用 64 位整数累计实际预取条数 P、清理掉的预取条
 
 预热后若 `/reset` 失败，本轮在发送正式请求前停止。计时结束后若 `/read` 超时、返回 HTTP 错误或响应无法解析，客户端仍将完成请求数、耗时和 TPS 写入同一条 JSONL 记录，并在 `echo_transfer_stats_error` 中记录错误的 `type` 和 `message`。读取统计的等待时间不计入 TPS。
 
-用同一版本做 C4 阈值对照时，在两次 D 端启动参数中分别设置 `"echo_c4_threshold": "ema"` 和 `"echo_c4_threshold": "max_ema_last"`（默认）。两组均启用统计，保持预取预算、池容量和请求相同。先比较无效预取占比，再比较按需补回条数和输出 TPS。分数阈值快速回落时，较高的门槛可能削减有用预取。
+用同一版本做 C4 阈值对照时，在两次 D 端启动参数中分别设置 `"echo_c4_threshold": "ema"` 和 `"echo_c4_threshold": "max_ema_last"`（默认）。两组均启用统计，保持暂存容量、共享池容量和请求相同。先比较无效预取占比，再比较按需补回条数和输出 TPS。分数阈值快速回落时，较高的门槛可能削减有用预取。
 
-用同一 P/D 集群、TP=4、prompt、采样参数和计时方式分别跑原生和 ECHO。D 端保留原配置：`top_k=512`、`device_buffer_size=1536`、`host_to_device_ratio=10` 和 `swap_in_block_size=960`。仅 ECHO 组再设置 `echo_pool_size=136448`、`echo_alpha=0.5` 和 `echo_prefetch_fraction=0.01`。两组沿用相同的 Decode 并发上限。每组预热，并为每次运行指定独立的 `bench_serving --output-file`。记录每组的峰值 running 和 retract，以及实际生成的 token 数。
+用同一 P/D 集群、TP=4、prompt、采样参数和计时方式分别跑原生和 ECHO。D 端保留原配置：`top_k=512`、`device_buffer_size=1536`、`host_to_device_ratio=10` 和 `swap_in_block_size=960`。仅 ECHO 组再设置 `echo_pool_size=136448`、`echo_alpha=0.5`，通过 `echo_prefetch_enabled` 做开关对照。两组沿用相同的 Decode 并发上限。每组预热，并为每次运行指定独立的 `bench_serving --output-file`。记录每组的峰值 running 和 retract，以及实际生成的 token 数。
 
 ECHO 的 D 端对新请求预分配使用 95% 的逻辑 FULL 池准入水位。设备上已有请求时，接纳队首后须至少剩余 5% 的 FULL 槽（向上按逻辑页取整）。设备空闲时首个请求沿用原容量检查。已准入请求可继续生成并使用这部分余量，原有的 512-token 预留独立计算。
 

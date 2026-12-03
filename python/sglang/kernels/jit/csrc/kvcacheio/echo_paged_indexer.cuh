@@ -49,8 +49,7 @@ void launch_sm90_scores(
     View reqs,
     View ema,
     tvm::ffi::Optional<View> last_exact,
-    View budgets,
-    double fraction,
+    View stage_counts,
     int offset,
     View rev,
     View owner,
@@ -118,8 +117,7 @@ void launch_sm90_scores(
       indices(reqs),
       ptr<float>(ema),
       last_exact ? ptr<float>(last_exact.value()) : nullptr,
-      ptr<int>(budgets),
-      fraction,
+      ptr<int>(stage_counts),
       offset};
   constexpr auto kernel = deep_gemm::sm90_echo_fp8_paged_mqa_logits<
       1,

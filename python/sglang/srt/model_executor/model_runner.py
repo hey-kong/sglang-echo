@@ -1053,7 +1053,7 @@ class ModelRunner:
         self.hisparse_coordinator = HiSparseCoordinator(
             echo_pool_size=echo_config.get("echo_pool_size"),
             echo_alpha=echo_config.get("echo_alpha", 0.5),
-            echo_prefetch_fraction=echo_config.get("echo_prefetch_fraction", 0.01),
+            echo_prefetch_enabled=echo_config.get("echo_prefetch_enabled", True),
             echo_transfer_stats=echo_config.get("echo_transfer_stats", False),
             echo_c4_threshold=echo_config.get("echo_c4_threshold", "max_ema_last"),
             max_running_requests=self.max_running_requests,
