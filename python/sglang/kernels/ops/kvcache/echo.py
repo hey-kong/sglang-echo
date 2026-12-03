@@ -1,6 +1,5 @@
 """Graph-capturable metadata passes for the layer-shared ECHO decode cache."""
 
-import math
 from functools import cache
 from pathlib import Path
 
@@ -291,11 +290,16 @@ def _map_c4_write(
 
 @triton.jit
 def _discard_prefetch(
-    host_ids, budgets, reverse, WIDTH: tl.constexpr, BLOCK: tl.constexpr, counters=None
+    host_ids,
+    stage_counts,
+    reverse,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    counters=None,
 ):
     row = tl.program_id(1)
     start = tl.program_id(0) * BLOCK
-    used = tl.load(budgets + row)
+    used = tl.load(stage_counts + row)
     if start < used:
         col = start + tl.arange(0, BLOCK)
         stage = row * WIDTH + col
@@ -374,7 +378,8 @@ class EchoCache:
         capacity,
         max_batch,
         alpha,
-        fraction,
+        *,
+        prefetch_enabled=True,
         transfer_stats=False,
         c4_threshold="max_ema_last",
     ):
@@ -390,8 +395,10 @@ class EchoCache:
             raise ValueError("ECHO requires CUDA DSA MLA or DeepSeek-V4 C4")
         if torch.cuda.get_device_capability(c.device) < (8, 9):
             raise ValueError("The ECHO FP8 indexer requires SM89 or newer")
-        if not 0 <= alpha <= 1 or not 0 <= fraction <= 1:
-            raise ValueError("echo_alpha and echo_prefetch_fraction must be in [0, 1]")
+        if not 0 <= alpha <= 1:
+            raise ValueError("echo_alpha must be in [0, 1]")
+        if not isinstance(prefetch_enabled, bool):
+            raise ValueError("echo_prefetch_enabled must be a boolean")
         if (
             type(capacity) is not int
             or capacity % c.page_size
@@ -411,7 +418,8 @@ class EchoCache:
         if c4_threshold not in ("ema", "max_ema_last"):
             raise ValueError("echo_c4_threshold must be 'ema' or 'max_ema_last'")
         self.first = allocator.reserve_tail(capacity)
-        self.capacity, self.alpha, self.fraction = capacity, alpha, fraction
+        self.capacity, self.alpha = capacity, alpha
+        self.prefetch_enabled = prefetch_enabled
         # Both passes are captured once. Only their device-side loop bounds
         # depend on the misses at replay time.
         self.eviction_grid = (min(32, triton.cdiv(capacity, 256)),)
@@ -441,15 +449,16 @@ class EchoCache:
         # -2 denotes an unadmitted row (also used by graph/autotune warmup);
         # -1 means every token is backed. Nonnegative is the write-page token.
         self.latest = torch.full((slots,), -2, **opt)
-        # At most K predictions can be useful for one row. Size scratch for
-        # that ceiling even when the model advertises a much longer context.
-        self.stage_width = max(
-            1, min(c.top_k, math.ceil(c.req_to_host_pool.shape[1] * fraction))
-        )
-        stage_slots = max_batch * self.stage_width if fraction else 1
+        # The forward stream reuses this workspace across layers. Each C4
+        # row owns one physical page; MLA can stage one exact working set.
+        self.stage_width = c.page_size if c.is_dsv4_hisparse else c.top_k
+        if not prefetch_enabled:
+            self.stage_width = 0
+        # The shared recall ABI still takes tensor handles in the off mode.
+        stage_slots = max(1, max_batch * self.stage_width)
         if stage_slots >= 2**31 - 2:
             raise ValueError("ECHO prefetch workspace exceeds the int32 mapping range")
-        self.budgets = torch.zeros(max_batch, **opt)
+        self.stage_counts = torch.zeros(max_batch, **opt)
         self.stage_hosts = torch.empty((stage_slots,), **opt)
         if c.is_dsv4_hisparse:
             stage_bytes = (
@@ -458,7 +467,6 @@ class EchoCache:
         else:
             stage_bytes = stage_slots * c.item_size_bytes
         self.stage_kv = torch.empty(stage_bytes, dtype=torch.uint8, device=c.device)
-        self.prefetch_enabled = fraction > 0
         keep_last = (
             c.is_dsv4_hisparse
             and self.prefetch_enabled
@@ -583,8 +591,7 @@ class EchoCache:
                     reqs,
                     self.ema[layer],
                     self.last_exact[layer] if self.last_exact is not None else None,
-                    self.budgets,
-                    self.fraction,
+                    self.stage_counts,
                     offset,
                     *self._args(layer),
                 )
@@ -602,8 +609,8 @@ class EchoCache:
             lens,
             self.ema[layer],
             self.last_exact[layer] if self.last_exact is not None else None,
-            self.budgets,
-            self.fraction,
+            self.stage_counts,
+            self.prefetch_enabled,
             logits,
             offset,
             *self._args(layer),
@@ -691,16 +698,19 @@ class EchoCache:
         )
         if self.prefetch_enabled:
             _discard_prefetch[
-                (triton.cdiv(self.stage_width, 128), min(rows, self.budgets.numel()))
+                (
+                    triton.cdiv(self.stage_width, 128),
+                    min(rows, self.stage_counts.numel()),
+                )
             ](
                 self.stage_hosts,
-                self.budgets,
+                self.stage_counts,
                 self.reverse[layer],
                 self.stage_width,
                 128,
                 counters,
             )
-            self.budgets.zero_()
+            self.stage_counts.zero_()
         _resolve[grid](
             output, self.reverse[layer], self.plan, self.first, output.stride(0), k, 128
         )

@@ -30,8 +30,7 @@ def test_sm90_chunk_forwards_schedule_layer_and_global_row(monkeypatch):
     monkeypatch.setattr(echo, "_sm90_paged_indexer", lambda heads: launcher)
     cache = echo.EchoCache.__new__(echo.EchoCache)
     cache.ema, cache.last_exact = torch.rand(2, 5), torch.rand(2, 5)
-    cache.budgets = torch.zeros(4, dtype=torch.int32)
-    cache.fraction = 0.01
+    cache.stage_counts = torch.zeros(4, dtype=torch.int32)
     cache._args = lambda layer: ()
     q = torch.empty((2, 1, 32, 128), dtype=torch.float8_e4m3fn)
     keys = torch.empty((10, 64, 1, 132), dtype=torch.uint8)
@@ -47,10 +46,28 @@ def test_sm90_chunk_forwards_schedule_layer_and_global_row(monkeypatch):
     assert passed[5] is schedule and passed[6] is logits and passed[7] is reqs
     assert passed[8].data_ptr() == cache.ema[1].data_ptr()
     assert passed[9].data_ptr() == cache.last_exact[1].data_ptr()
-    assert passed[10] is cache.budgets and passed[11:] == (0.01, 2)
+    assert passed[10] is cache.stage_counts and passed[11:] == (2,)
     with pytest.raises(ValueError, match="SM90"):
         cache.scores(*args, sm90_schedule=schedule.T)
     launcher.scores.assert_called_once()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_generic_indexer_forwards_prefetch_mode(enabled):
+    cache = echo.EchoCache.__new__(echo.EchoCache)
+    cache.ema, cache.last_exact = torch.rand(1, 2), None
+    cache.stage_counts = torch.zeros(1, dtype=torch.int32)
+    cache.prefetch_enabled = enabled
+    cache.module = Mock()
+    cache._args = lambda layer: ()
+    q = torch.empty((1, 16, 128), dtype=torch.float8_e4m3fn)
+    keys = torch.empty((1, 64, 1, 132), dtype=torch.uint8)
+    lens = torch.tensor([16], dtype=torch.int32)
+    pages = torch.zeros((1, 1), dtype=torch.int32)
+    reqs = torch.ones(1, dtype=torch.int64)
+    cache.scores(0, q, keys, torch.ones(1, 16), lens, pages, reqs, 16)
+    args = cache.module.indexer.call_args.args
+    assert args[8] is cache.stage_counts and args[9] is enabled
 
 
 @pytest.mark.skipif(
@@ -58,7 +75,7 @@ def test_sm90_chunk_forwards_schedule_layer_and_global_row(monkeypatch):
 )
 def test_c4_transfer_counts_from_budget_discard_and_miss_plan():
     hosts = ints([[0, 1, 2, 3, 4], [-1] * 5, [5, 6, 7, -1, -1]])
-    budgets = ints([5, 0, 3])
+    stage_counts = ints([5, 0, 3])
     counts = torch.zeros((3, 3, 3), dtype=torch.int64, device=device)
     before = ints([41, -4, -5, 42, -7, -13, 43, -15])
 
@@ -66,7 +83,7 @@ def test_c4_transfer_counts_from_budget_discard_and_miss_plan():
         counters = counts[layer]
         reverse = before.clone()
         echo._cutoff[(1,)](ints([6] + [0] * 8), ints([0] * 256), ints([10]), counters)
-        echo._discard_prefetch[(3, 3)](hosts, budgets, reverse, 5, 2, counters)
+        echo._discard_prefetch[(3, 3)](hosts, stage_counts, reverse, 5, 2, counters)
         assert reverse.tolist() == [41, -1, -1, 42, -1, -1, 43, -1]
 
     counts[1, 0] = 2**32
@@ -435,6 +452,38 @@ def test_c4_maps_only_completed_groups():
     assert latest.tolist() == [-2, 2, 1, 0, -1]
 
 
+@pytest.mark.skipif(
+    interpreter or not on_gpu or torch.cuda.get_device_capability() != (9, 0),
+    reason="requires Hopper",
+)
+@pytest.mark.parametrize("empty", [False, True])
+def test_sm90_nonblocking_score_ring(empty):
+    from sglang.kernels.jit.utils import load_jit
+
+    module = load_jit(
+        "test_echo_score_ring",
+        cuda_files=[
+            str(Path(__file__).resolve().with_name("echo_score_ring_test.cuh"))
+        ],
+        extra_include_paths=[str(path.parents[2] / "jit/csrc")],
+        cuda_wrappers=[("run", "sglang::echo::test::launch")],
+    )
+    decisions = torch.full((7, 128), -1, dtype=torch.int32, device=device)
+    pages = ints([-1] * 6)
+    scores = torch.full((5, 64), -1, dtype=torch.int32, device=device)
+    module.run(ints([0, 64]), decisions, pages, scores, empty)
+    if empty:
+        assert pages.tolist() == [-1] * 5 + [0]
+        return
+    # All four math warps saw the same status for each attempt.
+    assert torch.equal(
+        decisions, ints([1, 1, 1, 1, 0, 2, 1])[:, None].expand_as(decisions)
+    )
+    expected = ints([0, 64, 128, 192, 384])
+    assert pages.tolist() == expected.tolist() + [5]
+    assert torch.equal(scores, expected[:, None] + torch.arange(64, device=device))
+
+
 @pytest.mark.parametrize(
     ("c4", "threshold", "sm90_heads"),
     [
@@ -491,10 +540,11 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
         # The test pool reserves a full C4 page, twice the exact working set.
         capacity, c.page_size = 64, 64
     cache = echo.EchoCache(
-        c, capacity, 2, 0.5, 0.001, transfer_stats=c4, c4_threshold=threshold
+        c, capacity, 2, 0.5, transfer_stats=c4, c4_threshold=threshold
     )
     assert (cache.last_exact is not None) == (c4 and threshold == "max_ema_last")
-    assert cache.stage_width == k
+    stage_width = 64 if c4 else k
+    assert cache.stage_width == stage_width
     q = torch.randn((2, heads, 128), device=device).to(torch.float8_e4m3fn)
     keys = torch.randn((2 * n, 128), device=device).to(torch.float8_e4m3fn)
     weights = torch.randn((2, heads), device=device)
@@ -519,7 +569,7 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
         packed = backing[:, : 64 * 132].view_as(packed).copy_(packed)
         weights = torch.nn.functional.pad(weights, (0, 8))[:, :heads]
         # One schedule stresses ring wrap and row transitions, the other
-        # exercises cross-CTA budget contention and native SM assignment.
+        # exercises cross-CTA slot contention and native SM assignment.
         num_sms = 1 if sm90_heads == 32 else deep_gemm.get_num_sms()
         full_schedule = deep_gemm.get_paged_mqa_logits_metadata(
             lens[:, None], 64, num_sms
@@ -574,13 +624,14 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
         # ticket left when the same scoring graph is entered. With one CTA
         # this crosses rows; with the native SM count CTAs race for the ticket.
         cache.kth_scores.fill_(-1e9)
+        # A single valid page per launch guarantees a free score slot. The
+        # second row has exactly one fewer backed candidate than staging slots.
+        lens.copy_(ints([stage_width, stage_width - 1]))
         score(slice(0, 1))
-        fraction = cache.fraction
-        cache.fraction = (k - 1) / n
         score(slice(1, 2))
-        cache.fraction = fraction
-        assert cache.budgets.tolist() == [k, k - 1]
-        staged = cache.stage_hosts.view(2, k)
+        lens.fill_(n)
+        assert cache.stage_counts.tolist() == [stage_width, stage_width - 1]
+        staged = cache.stage_hosts.view(2, stage_width)
         before = staged.clone()
         budget_graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(budget_graph):
@@ -591,10 +642,10 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
             bypass_logits.fill_(float("nan"))
             budget_graph.replay()
             assert torch.equal(bypass_logits, native)
-            assert cache.budgets.tolist() == [k, k]
+            assert cache.stage_counts.tolist() == [stage_width, stage_width]
             assert torch.equal(staged[0], before[0])
             assert torch.equal(staged[1, :-1], before[1, :-1])
-            assert staged[1].unique().numel() == k
+            assert staged[1].unique().numel() == stage_width
         selected = native.topk(k).indices.int()
         locs = cache.recall(0, reqs, lens, selected).cpu().long()
         ids = selected.cpu().long() + torch.arange(2)[:, None] * n
@@ -617,9 +668,11 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
         expected = torch.nonzero(native[0] > best.values[-1]).flatten()
         expected = expected[expected != best.indices[0]]
         assert expected.numel() > 0
-        assert cache.budgets.tolist() == [expected.numel(), 0]
-        staged = cache.stage_hosts[: expected.numel()].long()
-        assert torch.equal(staged.sort().values, expected)
+        used, padded = cache.stage_counts.tolist()
+        assert 0 <= used <= expected.numel() and padded == 0
+        staged = cache.stage_hosts[:used].long()
+        assert staged.unique().numel() == used
+        assert torch.isin(staged, expected).all()
         cache.recall(
             0, reqs, lens, torch.full((2, k), -1, device=device, dtype=torch.int32)
         )
@@ -634,7 +687,7 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
         cache.last_exact[0, 1:] = first.amax(dim=1)
         cache.ema.fill_(-1e9)
         gated = score()
-        assert torch.equal(gated, first) and not cache.budgets.any()
+        assert torch.equal(gated, first) and not cache.stage_counts.any()
         selected = gated.topk(k).indices.int()
         locs = cache.recall(0, reqs, lens, selected).cpu().long()
         ids = selected.cpu().long() + torch.arange(2)[:, None] * n
@@ -660,16 +713,24 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
         torch.testing.assert_close(logits, ref, atol=0.002, rtol=0.0001)
     # The speculative transfer uses scratch only, even with a low threshold.
     assert (cache.owner == -1).all()
-    assert cache.budgets.tolist() == [int(n * cache.fraction)] * 2
-    assert (cache.reverse <= -3).sum().item() == cache.budgets.sum().item()
-    cache.fraction = 0.0
-    control = score()
-    assert torch.equal(control, logits)
-    cache.fraction = 0.001
+    assert all(0 <= used <= stage_width for used in cache.stage_counts.tolist())
+    assert (cache.reverse <= -3).sum().item() == cache.stage_counts.sum().item()
+    if not sm90_heads:
+        cache.prefetch_enabled = False
+        assert torch.equal(score(), logits)
+        cache.prefetch_enabled = True
+
+    # A long row may have skipped pages. Give each row a fresh launch on one
+    # fully backed page to deterministically fill staging for the copy oracle.
+    lens.fill_(64)
+    for row in range(2):
+        score(slice(row, row + 1), 64)
+    lens.fill_(n)
+    assert cache.stage_counts.tolist() == [stage_width] * 2
     # Force the exact recall to use both sources in a single batch. Overwrite
     # the pinned fixture *after* prefetch to distinguish an HBM scratch hit
     # from an accidental second host read, then restore it for graph replay.
-    staged = cache.stage_hosts.view(2, cache.stage_width)[:, :k].cpu().long()
+    staged = cache.stage_hosts.view(2, stage_width).cpu().long()
     local = staged - torch.arange(2)[:, None] * n
     missing = torch.stack(
         [torch.arange(n)[~torch.isin(torch.arange(n), ids)][: k // 2] for ids in local]
@@ -687,7 +748,11 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
         actual[:, k // 2 :], expected[:, k // 2 :].bitwise_xor(255)
     )
     if c4:
-        assert cache.transfer_counts[0].sum(0).tolist() == [2 * k, k, 2 * k]
+        assert cache.transfer_counts[0].sum(0).tolist() == [
+            2 * stage_width,
+            2 * stage_width - k,
+            2 * k,
+        ]
     src.bitwise_xor_(255)
     assert (cache.reverse >= -1).all()
     assert (cache.owner >= 0).sum().item() == 2 * k
@@ -736,7 +801,7 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
     )
 
     # C4 may score row chunks before the batch-wide recall. The second chunk
-    # must keep the first chunk's tickets and apply its own, shorter budget.
+    # uses its own staging page even when the contexts have different lengths.
     cache.kth_scores.fill_(-1e9)
     lengths = [n, n // 2 + 3]
     lens.copy_(ints(lengths))
@@ -749,9 +814,7 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
             assert torch.equal(scores[0], native[row, :length])
         torch.testing.assert_close(scores[0], logits[row, :length])
         selected[row].copy_(scores[0, :length].topk(k).indices)
-    assert cache.budgets.tolist() == [
-        int(length * cache.fraction) for length in lengths
-    ]
+    assert all(0 <= used <= stage_width for used in cache.stage_counts.tolist())
     locations = cache.recall(0, reqs, lens, selected)
     ids = selected.cpu().long() + torch.arange(2)[:, None] * n
     torch.testing.assert_close(

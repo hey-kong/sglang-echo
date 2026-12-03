@@ -550,7 +550,7 @@ class HiSparseCoordinator:
         num_draft_tokens: int = 0,
         echo_pool_size: Optional[int] = None,
         echo_alpha: float = 0.5,
-        echo_prefetch_fraction: float = 0.01,
+        echo_prefetch_enabled: bool = True,
         max_running_requests: Optional[int] = None,
         echo_transfer_stats: bool = False,
         echo_c4_threshold: str = "max_ema_last",
@@ -761,7 +761,7 @@ class HiSparseCoordinator:
                 echo_pool_size,
                 max_running_requests or req_to_token_pool.size,
                 echo_alpha,
-                echo_prefetch_fraction,
+                prefetch_enabled=echo_prefetch_enabled,
                 transfer_stats=echo_transfer_stats,
                 c4_threshold=echo_c4_threshold,
             )

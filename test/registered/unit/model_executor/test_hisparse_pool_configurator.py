@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -13,6 +13,38 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestHiSparsePoolConfigurator(CustomTestCase):
+    def test_echo_prefetch_config_migration(self):
+        from sglang.srt.mem_cache.sparsity import factory
+
+        for value in ("0", "0.01"):
+            config = SimpleNamespace(
+                hisparse_config=f'{{"echo_prefetch_fraction": {value}}}'
+            )
+            with (
+                self.subTest(value=value),
+                patch.object(factory, "get_memory", return_value=config),
+                self.assertRaisesRegex(ValueError, 'echo_prefetch_enabled": false'),
+            ):
+                factory.parse_hisparse_config()
+
+    def test_echo_prefetch_config_boolean(self):
+        from sglang.srt.mem_cache.sparsity import factory
+
+        for value in ("true", "false", '"false"', "0"):
+            config = SimpleNamespace(
+                hisparse_config=f'{{"echo_prefetch_enabled": {value}}}'
+            )
+            with (
+                self.subTest(value=value),
+                patch.object(factory, "get_memory", return_value=config),
+            ):
+                if value in ("true", "false"):
+                    extra = factory.parse_hisparse_config().sparse_extra_config
+                    self.assertIs(extra["echo_prefetch_enabled"], value == "true")
+                else:
+                    with self.assertRaisesRegex(ValueError, "JSON boolean"):
+                        factory.parse_hisparse_config()
+
     def _compute_cell_size(
         self,
         kv_cache_dtype: torch.dtype,

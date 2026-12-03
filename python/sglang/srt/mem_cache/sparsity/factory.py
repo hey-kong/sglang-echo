@@ -76,6 +76,15 @@ def _parse_sparse_config() -> SparseConfig:
     else:
         extra_config = {}
 
+    if "echo_prefetch_fraction" in extra_config:
+        raise ValueError(
+            "echo_prefetch_fraction was removed. For the shared-pool ablation, "
+            'replace zero with "echo_prefetch_enabled": false. For prefetch, '
+            'remove the old key or set "echo_prefetch_enabled": true.'
+        )
+    if not isinstance(extra_config.get("echo_prefetch_enabled", True), bool):
+        raise ValueError("echo_prefetch_enabled must be a JSON boolean (true or false)")
+
     top_k = extra_config.pop("top_k", 2048)
     device_buffer_size = extra_config.pop("device_buffer_size", 2 * top_k)
     host_to_device_ratio = extra_config.pop("host_to_device_ratio", 2)
