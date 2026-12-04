@@ -198,6 +198,7 @@ from sglang.srt.runtime_context import (
     assert_published,
     get_context,
     get_device,
+    get_disagg,
     get_exec,
     get_global_dwdp_manager,
     get_lora,
@@ -1031,6 +1032,7 @@ class ModelRunner:
             return
         from sglang.srt.managers.hisparse_coordinator import (
             HiSparseCoordinator,
+            resolve_auto_echo_pool_size,
             resolve_shared_index_layers,
         )
         from sglang.srt.mem_cache.sparsity import parse_hisparse_config
@@ -1039,21 +1041,36 @@ class ModelRunner:
         hisparse_top_k = getattr(
             self.model_config.hf_text_config, "index_topk", hisparse_cfg.top_k
         )
-        echo_config = hisparse_cfg.sparse_extra_config or {}
-        if echo_config.get("echo_pool_size") is not None:
-            if (
-                get_exec().overlap.enable_two_batch_overlap
-                or get_parallel().dcp_enabled
-                or getattr(self.model_config.hf_text_config, "index_kpool", 1) > 1
-                or get_exec().kernel.enable_deepseek_v4_fp4_indexer
-            ):
-                raise ValueError(
-                    "ECHO requires the unpooled FP8 indexer and single-batch execution with DCP=1"
+        echo_config = hisparse_cfg.sparse_extra_config
+        echo_pool_size = echo_config["echo_pool_size"]
+        if echo_pool_size is not None and (
+            get_exec().overlap.enable_two_batch_overlap
+            or get_parallel().dcp_enabled
+            or getattr(self.model_config.hf_text_config, "index_kpool", 1) > 1
+            or get_exec().kernel.enable_deepseek_v4_fp4_indexer
+        ):
+            raise ValueError(
+                "ECHO requires the unpooled FP8 indexer and single-batch execution with DCP=1"
+            )
+        if echo_pool_size == "auto":
+            disagg = get_disagg()
+            max_prefill_tokens = 0
+            if disagg.disaggregation_mode != "decode" or disagg.enable_pd_role_switch:
+                max_prefill_tokens = min(
+                    self.model_config.context_len,
+                    self.effective_logical_max_total_num_tokens,
                 )
+            echo_pool_size = resolve_auto_echo_pool_size(
+                self.token_to_kv_pool_allocator,
+                self.max_running_requests or self.req_to_token_pool.size,
+                hisparse_top_k,
+                hisparse_cfg.device_buffer_size,
+                max_prefill_tokens,
+            )
         self.hisparse_coordinator = HiSparseCoordinator(
-            echo_pool_size=echo_config.get("echo_pool_size"),
+            echo_pool_size=echo_pool_size,
             echo_alpha=echo_config.get("echo_alpha", 0.5),
-            echo_prefetch_enabled=echo_config.get("echo_prefetch_enabled", True),
+            echo_prefetch_enabled=echo_config["echo_prefetch_enabled"],
             echo_transfer_stats=echo_config.get("echo_transfer_stats", False),
             echo_c4_threshold=echo_config.get("echo_c4_threshold", "max_ema_last"),
             max_running_requests=self.max_running_requests,

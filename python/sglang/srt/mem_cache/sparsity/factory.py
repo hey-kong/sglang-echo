@@ -80,9 +80,9 @@ def _parse_sparse_config() -> SparseConfig:
         raise ValueError(
             "echo_prefetch_fraction was removed. For the shared-pool ablation, "
             'replace zero with "echo_prefetch_enabled": false. For prefetch, '
-            'remove the old key or set "echo_prefetch_enabled": true.'
+            'remove the old key and set "echo_prefetch_enabled": true.'
         )
-    if not isinstance(extra_config.get("echo_prefetch_enabled", True), bool):
+    if not isinstance(extra_config.get("echo_prefetch_enabled", False), bool):
         raise ValueError("echo_prefetch_enabled must be a JSON boolean (true or false)")
 
     top_k = extra_config.pop("top_k", 2048)
@@ -123,7 +123,13 @@ def _parse_sparse_config() -> SparseConfig:
 
 def parse_hisparse_config() -> SparseConfig:
     """The hisparse config as resolved, with defaults where none was given."""
-    return _parse_sparse_config()
+    config = _parse_sparse_config()
+    extra = config.sparse_extra_config
+    pool = extra.setdefault("echo_pool_size", None)
+    if pool is not None and pool != "auto" and (type(pool) is not int or pool <= 0):
+        raise ValueError('echo_pool_size must be "auto", a positive integer, or null')
+    extra.setdefault("echo_prefetch_enabled", False)
+    return config
 
 
 def create_sparse_coordinator(

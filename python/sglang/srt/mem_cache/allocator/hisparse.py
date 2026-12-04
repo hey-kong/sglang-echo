@@ -34,6 +34,7 @@ class HiSparseTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self._size_full = size * host_to_device_ratio
         self._size_hisparse = size
         self.compress_ratio = 1
+        self.echo_decode = False
         self.dtype = dtype
         self.device = device
         self.page_size = page_size
@@ -115,6 +116,13 @@ class HiSparseTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self.logical_attn_allocator.available_size(),
             self.hisparse_attn_allocator.available_size(),
         )
+
+    def check_decode_capacity(self, **kwargs) -> bool:
+        # Paged MLA decode grows only the logical pool after ECHO admission.
+        # The page_size=1 allocation path still needs temporary physical slots.
+        if self.echo_decode and self.page_size > 1:
+            return self.logical_attn_allocator.check_decode_capacity(**kwargs)
+        return super().check_decode_capacity(**kwargs)
 
     def get_kvcache(self):
         return self._kvcache

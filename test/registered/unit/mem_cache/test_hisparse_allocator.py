@@ -21,6 +21,63 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestHiSparseDecodeRemap(CustomTestCase):
+    def test_fixed_echo_pool_leaves_room_for_first_single_slot_mla_request(self):
+        from sglang.kernels.ops.kvcache.echo import _reserve_echo_pool
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+
+        physical = PagedTokenToKVPoolAllocator(
+            size=10,
+            page_size=1,
+            dtype=torch.float32,
+            device="cpu",
+            kvcache=MagicMock(),
+            need_sort=False,
+        )
+        with self.assertRaisesRegex(
+            ValueError, "one private write slot and one temporary decode slot"
+        ):
+            _reserve_echo_pool(physical, 9)
+        self.assertEqual(physical.available_size(), 10)
+
+        self.assertEqual(_reserve_echo_pool(physical, 8), 3)
+        self.assertEqual(physical.available_size(), 2)
+        self.assertEqual(physical.alloc(1).item(), 1)  # private write
+        self.assertEqual(physical.alloc(1).item(), 2)  # temporary decode
+
+    def test_echo_mla_decode_capacity_after_private_pages_are_taken(self):
+        for page_size in (64, 1):
+            with self.subTest(page_size=page_size):
+                allocator = HiSparseTokenToKVPoolAllocator(
+                    size=2048,
+                    page_size=page_size,
+                    dtype=torch.float32,
+                    device="cpu",
+                    kvcache=MagicMock(),
+                    need_sort=False,
+                )
+                physical = allocator.hisparse_attn_allocator
+                physical.reserve_tail(2048 - 2 * page_size)
+                self.assertIsNotNone(physical.alloc(2 * page_size))
+                self.assertEqual(allocator.available_size(), 0)
+                args = {"num_tokens": page_size, "tree_cache": None}
+                self.assertFalse(allocator.check_decode_capacity(**args))
+                allocator.echo_decode = True
+                self.assertEqual(allocator.check_decode_capacity(**args), page_size > 1)
+                if page_size > 1:
+                    logical = allocator.logical_attn_allocator
+                    logical.use_triton_kernels = False
+                    before = logical.available_size()
+                    lengths = torch.tensor([1])
+                    self.assertIsNotNone(
+                        allocator.alloc_decode(lengths, lengths, torch.tensor([-1]))
+                    )
+                    self.assertEqual(logical.available_size(), before - page_size)
+                    self.assertFalse(
+                        allocator.check_decode_capacity(
+                            num_tokens=before, tree_cache=None
+                        )
+                    )
+
     def test_spec_scratch_is_charged_only_before_request_slot_allocation(self):
         allocator = object.__new__(HiSparseTokenToKVPoolAllocator)
         allocator.page_size = 64
