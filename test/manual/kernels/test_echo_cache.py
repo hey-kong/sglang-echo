@@ -896,6 +896,7 @@ def test_sm90_topk_observes_exact_boundary(rows, width, keep_last):
             scores[row, above : above + ties] = (
                 1 + torch.arange(ties, device=device) * 2**-23
             )
+        scores[0, k - 1] = 0.75  # Row 0 has exactly k - 1 higher scores.
         lens[8:12] = ints([0, k - 1, k, k + 1])
         scores[12].fill_(float("inf"))
         scores[13].fill_(-float("inf"))
@@ -912,6 +913,8 @@ def test_sm90_topk_observes_exact_boundary(rows, width, keep_last):
     cache = echo.EchoCache.__new__(echo.EchoCache)
     cache.alpha = 0.3
     cache.ema = torch.full((2, rows + 1), float("inf"), device=device)
+    if width == 8192:
+        cache.ema[1, 1] = 0.25  # Row 0 uses request slot 1.
     cache.last_exact = torch.full_like(cache.ema, -99) if keep_last else None
     cache.c = SimpleNamespace(num_real_reqs=ints([offset + rows - 1]))
     reference = echo.EchoCache.__new__(echo.EchoCache)
@@ -925,13 +928,18 @@ def test_sm90_topk_observes_exact_boundary(rows, width, keep_last):
         reference.observe(1, scores, raw, lens, reqs, offset)
 
     run()  # JIT before capture
+    if width == 8192:
+        # fmaf(0.7f, 0.75f, 0.3f * 0.25f) is 0x3f19999a.
+        # Fusing the prior term, or rounding both products, gives 0x3f199999.
+        for state in (cache, reference):
+            assert state.ema[1, 1].view(torch.int32).item() == 0x3F19999A
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         run()
     for delta in (0.0, -0.125):
         scores.add_(delta)
         graph.replay()
-        torch.testing.assert_close(cache.ema, reference.ema, atol=0, rtol=0)
+        assert torch.equal(cache.ema.view(torch.int32), reference.ema.view(torch.int32))
         if keep_last:
             torch.testing.assert_close(
                 cache.last_exact, reference.last_exact, atol=0, rtol=0

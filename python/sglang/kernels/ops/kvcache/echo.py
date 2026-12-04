@@ -347,7 +347,10 @@ def _observe(
     values = tl.load(logits + row.to(tl.int64) * L + pos, valid, other=float("inf"))
     kth = tl.min(values, 0)
     prior = tl.load(ema + req)
-    update = tl.where(prior == float("inf"), kth, ALPHA * prior + (1.0 - ALPHA) * kth)
+    # Match EchoTopKProblem::observe_kth: round the prior term before the FMA.
+    update = tl.where(
+        prior == float("inf"), kth, tl.fma(1.0 - ALPHA, kth, ALPHA * prior)
+    )
     valid_kth = (
         (req > 0)
         & (row + offset < tl.load(real))
