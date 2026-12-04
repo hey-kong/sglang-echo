@@ -1,6 +1,6 @@
 # SGLang-ECHO
 
-基于 SGLang HiSparse 的 ECHO 复现，支持 DeepSeek-V4-Flash-0731 和 GLM-5.2。[实现与验证](benchmark/echo/README.md)
+基于 SGLang HiSparse 的 ECHO 复现，支持 DeepSeek-V4-Flash-0731。[实现与验证](benchmark/echo/README.md)
 
 ## 安装
 
