@@ -120,7 +120,11 @@ __device__ void prefetch_tile(Pool p, int row, int req, int pos, unsigned candid
   int lane = threadIdx.x % 32;
   bool candidate = (candidates >> lane) & 1u;
   int host_id = candidate ? p.hosts[int64_t(req) * p.host_stride + pos + lane] : -1;
-  bool claimed = host_id >= 0 && atomicCAS(p.reverse + host_id, -1, -2) == -1;
+  using DeviceAtomic = cuda::atomic_ref<int, cuda::thread_scope_device>;
+  bool absent = host_id >= 0 && DeviceAtomic(p.reverse[host_id]).load(cuda::memory_order_relaxed) == -1;
+  if (!__any_sync(0xffffffff, absent)) return;
+  // Another CTA may claim the same Host ID between the probe and the CAS.
+  bool claimed = absent && atomicCAS(p.reverse + host_id, -1, -2) == -1;
   unsigned claims = __ballot_sync(0xffffffff, claimed);
   if (!claims) return;
   int start = 0;
@@ -154,11 +158,12 @@ __device__ void prefetch_tile(Pool p, int row, int req, int pos, unsigned candid
 }
 
 template <bool C4>
-__global__ void recall(Pool p, const int2* misses) {
+__global__ void recall(Pool p, const int3* misses, int* output) {
   int need = p.plan[0];
   int from_free = p.plan[5];
   for (int i = blockIdx.x * 4 + threadIdx.x / 32; i < need; i += gridDim.x * 4) {
-    int2 item = misses[i];
+    // Each unique copy publishes the slot for the reference that claimed it.
+    int3 item = misses[i];
     if (item.x < 0) asm volatile("trap;");  // selected KV must have backing storage
     int slot = i < from_free ? p.free_slots[p.plan[6] + i] : p.candidates[i - from_free];
     if (threadIdx.x % 32 == 0) {
@@ -167,6 +172,7 @@ __global__ void recall(Pool p, const int2* misses) {
       p.owner[slot] = item.x;
       p.priority[slot] = *p.epoch;
       p.reverse[item.x] = slot;
+      output[item.z] = p.first_slot + slot;
     }
     bool staged = item.y <= -3;
     copy_record<C4>(p.dst, p.first_slot + slot, staged ? p.stage_kv : p.src, staged ? -3 - item.y : item.x, p.bytes);
@@ -176,6 +182,7 @@ __global__ void recall(Pool p, const int2* misses) {
 template <bool C4>
 void launch_recall(
     View misses,
+    View output,
     int max_misses,
     View rev,
     View owner,
@@ -216,7 +223,7 @@ void launch_recall(
       bytes);
   int sms = host::runtime::get_sm_count(misses.device().device_id);
   int blocks = std::min((max_misses + 3) / 4, 4 * sms);
-  host::LaunchKernel(dim3(blocks), 128, misses.device())(recall<C4>, p, ptr<int2>(misses));
+  host::LaunchKernel(dim3(blocks), 128, misses.device())(recall<C4>, p, ptr<int3>(misses), ptr<int>(output));
 }
 
 // Single-producer/single-consumer handoff for a shared-memory ring. Acquire /

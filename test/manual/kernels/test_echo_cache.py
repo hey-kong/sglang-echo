@@ -183,7 +183,7 @@ def test_protect_age_and_release():
     reverse = ints([0, 2, 1, -1])
     epoch = torch.tensor([2**31], dtype=torch.int64, device=device)
     priority = ints([22, 1, 97, 0]).long()
-    plan = ints([-1] * 9)
+    plan = ints([-1] * 10)
     hist = ints([-1] * 256)
     echo._begin_step[(1,)](epoch, plan, hist)
     assert epoch.item() == 2**31 + 1
@@ -208,7 +208,8 @@ def test_protect_age_and_release():
         ints([2]),
         output,
         plan,
-        ints([-1] * 12),
+        ints([[-1] * 3] * 4),
+        4,
         64,
         2,
         2,
@@ -389,17 +390,19 @@ def test_eviction_grid_covers_large_window(blocks):
     not (interpreter or on_gpu), reason="requires Triton interpreter or CUDA"
 )
 def test_duplicate_misses_and_unused_predictions():
-    # Host 0 is resident. Host 1 was prefetched correctly, host 2 is a false
-    # positive, and host 3 must be fetched from host. Each miss occurs twice.
-    reqs, lens = ints([1]), ints([4])
-    hosts = ints([[-1] * 4, [0, 1, 2, 3]]).long()
-    top = ints([[0, 1, 3, 1, 3, -1]])
+    # Requests alias Host IDs across rows and lookup blocks. Host 0 is resident,
+    # 1 is staged, 2 is an unused prediction, and 3 needs a Host copy.
+    reqs, lens = ints([1, 2, 1]), ints([4, 4, 4])
+    hosts = ints([[-1] * 4, [0, 1, 2, 3], [3, 2, 1, 0]]).long()
+    top = ints([[0, 1, 3, 1, 3, -1], [0, 2, 3, 0, 2, 4], [0, 1, 2, 3, 0, 1]])
     reverse = ints([3, -3, -4, -1])
     priority = ints([0, 0, 0, 9]).long()
-    result = torch.empty_like(top)
-    misses = ints([[-99, -99]] * top.numel())
-    plan = ints([0] * 9)
-    echo._lookup[(1, 3)](
+    backing = ints([[-99] * 8] * 3)
+    result = backing[:, 1:7]
+    capacity = 2 * top.shape[1]  # the padded third row has no workspace
+    misses = ints([[-99] * 3] * capacity)
+    plan = ints([0] * 10)
+    echo._lookup[(3, 3)](
         reqs,
         lens,
         top,
@@ -407,33 +410,90 @@ def test_duplicate_misses_and_unused_predictions():
         reverse,
         priority,
         ints([27]).long(),
-        ints([-2, -1]),
-        ints([0, 64]),
-        ints([1]),
+        ints([-2, -1, -1]),
+        ints([0, 64, 128]),
+        ints([2]),
         result,
         plan,
         misses,
+        capacity,
         64,
         4,
         6,
         1,
-        6,
+        result.stride(0),
         6,
         2,
     )
-    assert result.tolist() == [[67, -3, -5, -3, -5, -1]]
-    assert plan[0].item() == 2
-    assert sorted(misses[:2].tolist()) == [[1, -3], [3, -1]]
-    assert (misses[2:] == -99).all()
+    assert result.tolist() == [
+        [67, -99, -99, -99, -99, -1],
+        [-99, -99, 67, -99, -99, -1],
+        [-1] * 6,
+    ]
+    assert (plan[0].item(), plan[9].item()) == (2, 6)
+    assert sorted(misses[:2, :2].tolist()) == [[1, -3], [3, -1]]
+    assert (misses[2:-6] == -99).all()
     assert priority[-1].item() == 27
     assert reverse.tolist() == [3, -2, -4, -2]
-    # Simulate the copy kernel publishing its two mappings.
-    reverse[1] = 0
-    reverse[3] = 1
+    # Publish the winning locations as the CUDA copy warp would. The winner
+    # for a given Host ID can be in either row.
+    for host, _, offset in misses[:2].tolist():
+        slot = {1: 0, 3: 1}[host]
+        reverse[host] = slot
+        result[divmod(offset, result.stride(0))] = 64 + slot
     echo._discard_prefetch[(1, 1)](ints([1, 2, -1, -1]), ints([2]), reverse, 4, 4)
-    echo._resolve[(1, 3)](result, reverse, plan, 64, 6, 6, 2)
+    echo._resolve_duplicates[(1,)](result, reverse, plan, misses, capacity, 64, 2)
     assert reverse.tolist() == [3, 0, -1, 1]
-    assert result.tolist() == [[67, 64, 65, 64, 65, -1]]
+    assert result.tolist() == [
+        [67, 64, 65, 64, 65, -1],
+        [65, 64, 67, 65, 64, -1],
+        [-1] * 6,
+    ]
+    assert (backing[:, [0, 7]] == -99).all()
+
+
+@pytest.mark.skipif(not (interpreter or on_gpu), reason="requires Triton or CUDA")
+@pytest.mark.parametrize("num_hosts", [1, 513, 1024])
+def test_full_miss_workspace(num_hosts):
+    # All 2 x 512 references miss. The unique and duplicate lists must fit
+    # exactly, including blocks containing only winners or only duplicates.
+    k = 512
+    capacity = 2 * k
+    ids = torch.arange(capacity, device=device).reshape(2, k) % num_hosts
+    hosts = torch.cat((torch.full_like(ids[:1], -1), ids))
+    top = ints(range(k)).repeat(2, 1)
+    records = ints([[-99] * 3] * capacity)
+    plan = ints([0] * 10)
+    echo._lookup[(2, k // 128)](
+        ints([1, 2]),
+        ints([k, k]),
+        top,
+        hosts,
+        ints([-1] * num_hosts),
+        torch.zeros(num_hosts, dtype=torch.int64, device=device),
+        ints([1]).long(),
+        ints([-2, -1, -1]),
+        ints([0, 64, 128]),
+        ints([2]),
+        torch.empty_like(top),
+        plan,
+        records,
+        capacity,
+        64,
+        k,
+        k,
+        1,
+        k,
+        k,
+        128,
+    )
+    assert (plan[0].item(), plan[9].item()) == (num_hosts, capacity - num_hosts)
+    assert records[:num_hosts, 0].unique().numel() == num_hosts
+    assert (records[:num_hosts, 1] == -1).all()
+    assert (records[num_hosts:, 1] == -99).all()
+    by_offset = records[records[:, 2].argsort()]
+    assert torch.equal(by_offset[:, 2], torch.arange(capacity, device=device))
+    assert torch.equal(by_offset[:, 0], ids.flatten())
 
 
 @pytest.mark.skipif(
@@ -703,18 +763,28 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
         cache.latest[1] = -1
         c.num_real_reqs.fill_(2)
     if cache.first_written is not None:
-        # Every score clears the threshold. Only the prefill prefix of this
-        # page is eligible, including when its Host slots are already mapped.
+        # Every score clears the threshold. Of the 29 backed prefix entries,
+        # k are resident and the others can be staged only once across passes.
         lens[0] = 64
         cache.first_written[1], cache.latest[1] = 29, 63
+        selected = torch.full((2, k), -1, dtype=torch.int32, device=device)
+        selected[0] = ints(range(k))
+        cache.recall(0, reqs, lens, selected)
+        resident = cache.reverse[0, :k].clone()
         cache.kth_scores.fill_(-1e9)
-        score(slice(0, 1), 64)
-        assert cache.stage_counts[0].item() == 29
-        assert torch.equal(cache.stage_hosts[:29].sort().values, ints(range(29)))
+        for _ in range(2):
+            score(slice(0, 1), 64)
+            used = cache.stage_counts[0].item()
+            assert used == 29 - k
+            assert torch.equal(
+                cache.stage_hosts[:used].sort().values, ints(range(k, 29))
+            )
+            assert torch.equal(cache.reverse[0, :k], resident)
         cache.recall(
             0, reqs, lens, torch.full((2, k), -1, device=device, dtype=torch.int32)
         )
         cache.transfer_counts.zero_()
+        cache.release(1, host_map[1])
         cache.kth_scores.fill_(float("inf"))
         cache.latest[1] = -1
         lens.fill_(n)
@@ -774,6 +844,9 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
         [torch.arange(n)[~torch.isin(torch.arange(n), ids)][: k // 2] for ids in local]
     )
     positions = torch.cat((local[:, : k // 2], missing), dim=1)
+    # Two references to one staged KV and two to one Host KV in each row.
+    positions[:, 1] = positions[:, 0]
+    positions[:, -1] = positions[:, -2]
     host_ids = positions + torch.arange(2)[:, None] * n
     expected = payload(src, host_ids).clone()
     src.bitwise_xor_(255)
@@ -781,6 +854,7 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
         0, reqs, lens, positions.to(device=device, dtype=torch.int32)
     )
     actual = payload(dst.cpu(), locations.cpu().long())
+    assert cache.plan[9].item() == 4
     torch.testing.assert_close(actual[:, : k // 2], expected[:, : k // 2])
     torch.testing.assert_close(
         actual[:, k // 2 :], expected[:, k // 2 :].bitwise_xor(255)
@@ -788,12 +862,12 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
     if c4:
         assert cache.transfer_counts[0].sum(0).tolist() == [
             2 * stage_width,
-            2 * stage_width - k,
-            2 * k,
+            2 * stage_width - (k - 2),
+            2 * (k - 2),
         ]
     src.bitwise_xor_(255)
     assert (cache.reverse >= -1).all()
-    assert (cache.owner >= 0).sum().item() == 2 * k
+    assert (cache.owner >= 0).sum().item() == 2 * (k - 2)
     # Re-admit both fixtures with the restored host payload.
     for row in (1, 2):
         cache.release(row, host_map[row])
@@ -816,7 +890,11 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
         p, w, m = cache.transfer_counts[0].sum(0).tolist()
         assert m == 0 and p == w
 
-    for positions in (torch.arange(k), torch.arange(n - k, n), torch.arange(k) // 2):
+    for positions in (
+        torch.arange(k),
+        torch.arange(n - k, n),
+        n // 2 + torch.arange(k) // 2,
+    ):
         selected.copy_(positions.expand(2, -1))
         graph.replay()
         torch.testing.assert_close(actual_scores, logits)
@@ -1015,7 +1093,7 @@ def test_c4_private_window_lookup():
             continue
         oldest = torch.maximum(first[reqs.long()], positions - 63)
         top = torch.stack([oldest - 1, oldest, positions, positions + 1, oldest], 1)
-        plan = ints([0] * 9)
+        plan = ints([0] * 10)
         echo._lookup[(3, 1)](
             reqs,
             positions + 1,
@@ -1029,7 +1107,8 @@ def test_c4_private_window_lookup():
             ints([2]),
             output,
             plan,
-            ints([-1] * 30),
+            ints([[-1] * 3] * 10),
+            10,
             512,
             256,
             5,
