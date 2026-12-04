@@ -654,10 +654,33 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
             assert torch.equal(staged[0], before[0])
             assert torch.equal(staged[1, :-1], before[1, :-1])
             assert staged[1].unique().numel() == stage_width
-        selected = native.topk(k).indices.int()
-        locs = cache.recall(0, reqs, lens, selected).cpu().long()
+        from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+
+        selected = torch.empty((2, k), dtype=torch.int32, device=device)
+        cache.topk_v2(
+            0,
+            reqs,
+            0,
+            bypass_logits,
+            lens,
+            pages,
+            torch.empty_like(selected),
+            64,
+            plan_topk_v2(lens),
+            selected,
+        )
+        chosen = native.gather(1, selected.long())
+        assert torch.equal(chosen.sort(descending=True).values, native.topk(k).values)
         ids = selected.cpu().long() + torch.arange(2)[:, None] * n
+        useful = (ids[:, :, None] == staged.cpu()[:, None, :]).any(-1).sum().item()
+        locs = cache.recall(0, reqs, lens, selected).cpu().long()
         torch.testing.assert_close(payload(dst.cpu(), locs), payload(src, ids))
+        assert cache.transfer_counts[0].sum(0).tolist() == [
+            2 * stage_width,
+            2 * stage_width - useful,
+            2 * k,
+        ]
+        assert not cache.stage_counts.any()
         for req in (1, 2):
             cache.release(req, host_map[req])
         cache.latest[1:] = -1
@@ -836,3 +859,101 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
         cache.recall(1, reqs, lens, selected)
         assert cache.transfer_counts[1].sum(0).tolist() == [0, 0, 2 * k]
         assert torch.equal(cache.transfer_counts[0], first_layer)
+
+
+@pytest.mark.skipif(
+    interpreter or not on_gpu or torch.cuda.get_device_capability() != (9, 0),
+    reason="requires the native Hopper paged Top-k v2",
+)
+@pytest.mark.parametrize(
+    "rows,width,keep_last", [(17, 8192, True), (4, 70016, False), (64, 70016, True)]
+)
+def test_sm90_topk_observes_exact_boundary(rows, width, keep_last):
+    from sglang.kernels.ops.attention.dsv4.topk import (
+        plan_topk_v2,
+        topk_transform_paged_v2,
+    )
+
+    k, offset = 512, 3
+    rng = torch.Generator(device=device).manual_seed(430)
+    scores = torch.randn(rows, width, device=device, generator=rng)
+    lens = ints([width - 3] * rows)
+    reqs = torch.arange(
+        1, rows + 1, device=device, dtype=torch.int64 if keep_last else torch.int32
+    )
+    pages = (
+        torch.arange(width // 64, device=device, dtype=torch.int32)
+        .repeat(rows, 1)
+        .flip(1)
+    )
+    if width == 8192:
+        # Force one FP16 histogram bin to contain these distinct FP32
+        # candidates. Exercise ranked, all-selected, radix and overflow ties.
+        for row, ties in enumerate((1, 9, 17, 47, 89, 191, 1408, 2700)):
+            above = k - min(ties, 9)
+            scores[row].fill_(-2)
+            scores[row, :above] = 2
+            scores[row, above : above + ties] = (
+                1 + torch.arange(ties, device=device) * 2**-23
+            )
+        lens[8:12] = ints([0, k - 1, k, k + 1])
+        scores[12].fill_(float("inf"))
+        scores[13].fill_(-float("inf"))
+        reqs[14] = 0
+        lens[15] = k
+        scores[15].fill_(float("nan"))
+    else:
+        # Mixed register, streaming and cluster work. A nonzero offset and
+        # an otherwise valid final row reproduce row-chunk/graph padding.
+        lens[1:3] = ints([15001, 18001])
+    plan = plan_topk_v2(lens, static_threshold=32768)
+    raw = torch.empty((rows, k), dtype=torch.int32, device=device)
+    mapped, native_raw, native_mapped = (torch.empty_like(raw) for _ in range(3))
+    cache = echo.EchoCache.__new__(echo.EchoCache)
+    cache.alpha = 0.3
+    cache.ema = torch.full((2, rows + 1), float("inf"), device=device)
+    cache.last_exact = torch.full_like(cache.ema, -99) if keep_last else None
+    cache.c = SimpleNamespace(num_real_reqs=ints([offset + rows - 1]))
+    reference = echo.EchoCache.__new__(echo.EchoCache)
+    reference.__dict__.update(cache.__dict__)
+    reference.ema = cache.ema.clone()
+    reference.last_exact = cache.last_exact.clone() if keep_last else None
+
+    def run():
+        cache.topk_v2(1, reqs, offset, scores, lens, pages, mapped, 64, plan, raw)
+        # Compare against the actual emitted set, including backend tie choices.
+        reference.observe(1, scores, raw, lens, reqs, offset)
+
+    run()  # JIT before capture
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for delta in (0.0, -0.125):
+        scores.add_(delta)
+        graph.replay()
+        torch.testing.assert_close(cache.ema, reference.ema, atol=0, rtol=0)
+        if keep_last:
+            torch.testing.assert_close(
+                cache.last_exact, reference.last_exact, atol=0, rtol=0
+            )
+        topk_transform_paged_v2(
+            scores, lens, pages, native_mapped, 64, plan, native_raw
+        )
+        for indices, locations in ((raw, mapped), (native_raw, native_mapped)):
+            pos = indices.long().clamp_min(0)
+            expected = torch.where(
+                indices >= 0, pages.gather(1, pos // 64) * 64 + pos % 64, -1
+            )
+            assert torch.equal(locations, expected)
+
+        def selected_values(indices):
+            values = scores.gather(1, indices.long().clamp_min(0))
+            return values.masked_fill(indices < 0, -float("inf")).sort().values
+
+        torch.testing.assert_close(
+            selected_values(raw),
+            selected_values(native_raw),
+            atol=0,
+            rtol=0,
+            equal_nan=True,
+        )

@@ -160,6 +160,63 @@ struct TopKPagedParams {
   }
 };
 
+#ifndef USE_ROCM
+// Only instantiated by the Hopper C4 ECHO FP32 paged selector.
+struct EchoKthState {
+  const void* reqs;
+  const int32_t* real_rows;
+  float* ema;
+  float* last_exact;
+  uint32_t row_offset;
+  uint32_t width;
+  bool wide_reqs;
+  float alpha;
+  float one_minus_alpha;
+};
+
+struct EchoTopKProblem : TopKProblem {
+  EchoKthState state;
+  uint32_t row;
+
+  SGL_DEVICE float selected_score(int32_t raw) const {
+    return static_cast<uint32_t>(raw) < min(seq_len, state.width) ? in[raw] : -impl::infinity_value();
+  }
+  SGL_DEVICE void observe_kth(float kth) const {
+    if (!isfinite(kth) || seq_len > state.width || static_cast<int64_t>(row) + state.row_offset >= *state.real_rows)
+      return;
+    const auto req =
+        state.wide_reqs ? static_cast<const int64_t*>(state.reqs)[row] : static_cast<const int32_t*>(state.reqs)[row];
+    if (req <= 0) return;
+    const float prior = state.ema[req];
+    state.ema[req] = prior == impl::infinity_value() ? kth : fmaf(state.one_minus_alpha, kth, state.alpha * prior);
+    if (state.last_exact) state.last_exact[req] = kth;
+  }
+  template <typename Score>
+  SGL_DEVICE void observe_min(uint32_t n, Score score) const {
+    if (threadIdx.x >= device::kWarpSize) return;
+    if (n == 1) {
+      if (threadIdx.x == 0) observe_kth(score(0));
+      return;
+    }
+    float value = impl::infinity_value();
+    for (uint32_t i = threadIdx.x; i < n; i += device::kWarpSize)
+      value = fminf(value, score(i));
+    value = device::warp::reduce_min(value);
+    if (threadIdx.x == 0) observe_kth(value);
+  }
+};
+
+struct EchoTopKPagedParams : TopKPagedParams {
+  EchoKthState state;
+  SGL_DEVICE EchoTopKProblem problem(uint32_t row, uint32_t length) const {
+    return {TopKPagedParams::problem(row, length), state, row};
+  }
+  SGL_DEVICE EchoTopKProblem problem(uint32_t row) const {
+    return problem(row, static_cast<uint32_t>(seq_lens[row]));
+  }
+};
+#endif
+
 struct TopKRaggedParams {
   float* __restrict__ scores;  // NOTE: may write
   const int32_t* __restrict__ seq_lens;
@@ -204,9 +261,15 @@ kpool_expand(uint32_t num_pools, uint32_t topk, int32_t* out, const PageTransfor
 }
 
 template <bool kPDL, TopKMode kMode>
-SGL_DEVICE void trivial_transform(const TopKProblem& problem, const PageTransform& transform) {
+SGL_DEVICE void trivial_transform(const auto& problem, const PageTransform& transform) {
   device::PDLWaitPrimary<kPDL>();
   device::PDLTriggerSecondary<kPDL>();
+  if constexpr (impl::tracks_kth<decltype(problem)>) {
+    // Below K there is no observation. At exactly K the output is the
+    // identity, so read the contiguous input directly.
+    if (problem.seq_len == problem.topk)
+      problem.observe_min(problem.topk, [&](uint32_t i) { return problem.selected_score(i); });
+  }
   if constexpr (kMode == TopKMode::KPOOL) {
     return kpool_expand(
         problem.seq_len, problem.topk, problem.out, transform, [](uint32_t r) { return static_cast<int32_t>(r); });
@@ -492,8 +555,8 @@ TOPK_KERNEL void topk_packed_kernel(const __grid_constant__ TopKPackedParams par
  * - Level 2: max_seq_len <= cluster_floor  -> trivial + register<4> + streaming
  * - Level 3: max_seq_len > cluster_floor   -> + epilogue process of cluster path
  */
-template <bool kPDL, int kLevel, TopKMode kMode>
-TOPK_KERNEL void topk_main_kernel(const __grid_constant__ TopKPagedParams params) {
+template <bool kPDL, int kLevel, TopKMode kMode, typename Params = TopKPagedParams>
+TOPK_KERNEL void topk_main_kernel(const __grid_constant__ Params params) {
   device::enable_smem_spilling();
   constexpr bool kNeedStaging = kMode != TopKMode::INDICES;
   constexpr bool kHandleCluster = (kLevel == 3);
@@ -578,8 +641,8 @@ constexpr uint32_t kClusterMaxBatch = 512;
 #define CLUSTER_TOPK_KERNEL TOPK_KERNEL __cluster_dims__(1, kClusterSize, 1)
 
 /// Persistent cluster kernel for the items the plan routed to the pool; topk_main_kernel handles the rest.
-template <bool kPDL, uint32_t kClusterSize>
-CLUSTER_TOPK_KERNEL void topk_persistent_cluster_kernel(const __grid_constant__ TopKPagedParams params) {
+template <bool kPDL, uint32_t kClusterSize, typename Params = TopKPagedParams>
+CLUSTER_TOPK_KERNEL void topk_persistent_cluster_kernel(const __grid_constant__ Params params) {
   device::enable_smem_spilling();
   using ClusterN = impl::TopKCluster<kClusterSize>;
   __shared__ impl::MaxSmem<typename ClusterN::Smem> smem;
@@ -599,8 +662,8 @@ CLUSTER_TOPK_KERNEL void topk_persistent_cluster_kernel(const __grid_constant__ 
   }
 }
 
-template <bool kPDL, TopKMode kMode, uint32_t kClusterSize, uint32_t kOccupancy>
-CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__ TopKPagedParams params) {
+template <bool kPDL, TopKMode kMode, uint32_t kClusterSize, uint32_t kOccupancy, typename Params = TopKPagedParams>
+CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__ Params params) {
   device::enable_smem_spilling();
   constexpr bool kNeedStaging = kMode != TopKMode::INDICES;
   const auto bx = blockIdx.x;
@@ -1154,8 +1217,8 @@ struct TopKKernel {
     }
   }
 
-  template <TopKMode kMode>
-  static void launch(const TopKPagedParams& params, const uint32_t max_seq_len, const DLDevice device) {
+  template <TopKMode kMode, typename Params>
+  static void launch(const Params& params, const uint32_t max_seq_len, const DLDevice device) {
     using namespace host;
     const auto batch_size = params.batch_size;
 #if SUPPORT_CLUSTER
@@ -1165,7 +1228,7 @@ struct TopKKernel {
         if (batch_size <= kMaxCluster16BatchSize) {
           constexpr uint32_t kClusterSize = 16;
           // Widths above 8 are non-portable; the launch is rejected without this.
-          const auto kernel = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 1>;
+          const auto kernel = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 1, Params>;
           const auto kernel_ptr = reinterpret_cast<const void*>(kernel);
           runtime::init_per_device(device, [kernel_ptr] {
             CHECK_CUDA(::cudaFuncSetAttribute(kernel_ptr, ::cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
@@ -1181,16 +1244,16 @@ struct TopKKernel {
           constexpr uint32_t kClusterSize = 8;
           return LaunchKernel({batch_size, kClusterSize}, kBlockSize, device)
               .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
-              .launch(topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 2>, params);
+              .launch(topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 2, Params>, params);
         } else {
           constexpr uint32_t kClusterSize = 8;
           const uint32_t num_clusters = std::min(batch_size, kNumPersistentClusters);
           LaunchKernel({num_clusters, kClusterSize}, kBlockSize, device)
               .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
-              .launch(topk_persistent_cluster_kernel<kUsePDL, kClusterSize>, params);
+              .launch(topk_persistent_cluster_kernel<kUsePDL, kClusterSize, Params>, params);
           LaunchKernel(batch_size, kBlockSize, device)
               .config({.use_pdl = kUsePDL})
-              .launch(topk_main_kernel<kUsePDL, /*kLevel=*/3, kMode>, params);
+              .launch(topk_main_kernel<kUsePDL, /*kLevel=*/3, kMode, Params>, params);
           return void();
         }
       }
@@ -1214,19 +1277,19 @@ struct TopKKernel {
     if (max_seq_len <= kReg2MaxSeqLen) {
       LaunchKernel(batch_size, kBlockSize, device)
           .config({.use_pdl = kUsePDL})
-          .launch(topk_main_kernel<kUsePDL, /*kLevel=*/0, kMode>, params);
+          .launch(topk_main_kernel<kUsePDL, /*kLevel=*/0, kMode, Params>, params);
     } else if (max_seq_len <= kReg4MaxSeqLen) {
       LaunchKernel(batch_size, kBlockSize, device)
           .config({.use_pdl = kUsePDL})
-          .launch(topk_main_kernel<kUsePDL, /*kLevel=*/1, kMode>, params);
+          .launch(topk_main_kernel<kUsePDL, /*kLevel=*/1, kMode, Params>, params);
     } else {
       LaunchKernel(batch_size, kBlockSize, device)
           .config({.use_pdl = kUsePDL})
-          .launch(topk_main_kernel<kUsePDL, /*kLevel=*/2, kMode>, params);
+          .launch(topk_main_kernel<kUsePDL, /*kLevel=*/2, kMode, Params>, params);
     }
   }
 
-  static void transform_paged(
+  static TopKPagedParams paged_params(
       const tvm::ffi::TensorView scores,
       const tvm::ffi::TensorView seq_lens,
       const tvm::ffi::Optional<tvm::ffi::TensorView> page_table,
@@ -1292,10 +1355,7 @@ struct TopKKernel {
 
     const auto page_bits = static_cast<uint32_t>(std::countr_zero(page_size));
     const auto batch_size = static_cast<uint32_t>(B.unwrap());
-    const auto max_seq_len = static_cast<uint32_t>(L.unwrap());
-    const auto device = device_.unwrap();
-
-    const auto params = TopKPagedParams{
+    return TopKPagedParams{
         .scores = static_cast<const float*>(scores.data_ptr()),
         .seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr()),
         .page_table = page_table_ptr,
@@ -1316,7 +1376,18 @@ struct TopKKernel {
         .pool_bits = 0,
         .out_cols = topk,
     };
+  }
 
+  static void transform_paged(
+      const tvm::ffi::TensorView scores,
+      const tvm::ffi::TensorView seq_lens,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> page_table,
+      const tvm::ffi::TensorView page_indices,
+      const uint32_t page_size,
+      const tvm::ffi::TensorView metadata,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> raw_indices) {
+    const auto params = paged_params(scores, seq_lens, page_table, page_indices, page_size, metadata, raw_indices);
+    using namespace host;
     const auto dispatch = [&]<typename F>(F&& f) {
       const auto mode = raw_indices.has_value()  ? TopKMode::DUAL_OUTPUT
                         : page_table.has_value() ? TopKMode::PAGE_TABLE
@@ -1332,8 +1403,47 @@ struct TopKKernel {
           Panic("Invalid mode, this path should be unreachable");
       }
     };
-    dispatch([&]<TopKMode kMode>() { launch<kMode>(params, max_seq_len, device); });
+    dispatch([&]<TopKMode kMode>() { launch<kMode>(params, scores.size(1), scores.device()); });
   }
+
+#ifndef USE_ROCM
+  static void transform_paged_echo(
+      tvm::ffi::TensorView scores,
+      tvm::ffi::TensorView seq_lens,
+      tvm::ffi::TensorView page_table,
+      tvm::ffi::TensorView page_indices,
+      uint32_t page_size,
+      tvm::ffi::TensorView metadata,
+      tvm::ffi::TensorView raw_indices,
+      tvm::ffi::TensorView reqs,
+      tvm::ffi::TensorView real_rows,
+      tvm::ffi::TensorView ema,
+      tvm::ffi::Optional<tvm::ffi::TensorView> last_exact,
+      int32_t row_offset,
+      double alpha) {
+    using namespace host;
+    const auto base = paged_params(scores, seq_lens, page_table, page_indices, page_size, metadata, raw_indices);
+    auto device = SymbolicDevice{};
+    device.set_value(scores.device());
+    auto slots = SymbolicSize{"request slots"};
+    TensorMatcher({scores.size(0)}).with_dtype<int32_t, int64_t>().with_device(device).verify(reqs);
+    TensorMatcher({1}).with_dtype<int32_t>().with_device(device).verify(real_rows);
+    TensorMatcher({slots}).with_dtype<float>().with_device(device).verify(ema);
+    if (last_exact) TensorMatcher({slots}).with_dtype<float>().with_device(device).verify(last_exact.value());
+    RuntimeCheck(row_offset >= 0, "negative ECHO row offset");
+    const EchoKthState state{
+        reqs.data_ptr(),
+        static_cast<const int32_t*>(real_rows.data_ptr()),
+        static_cast<float*>(ema.data_ptr()),
+        last_exact ? static_cast<float*>(last_exact.value().data_ptr()) : nullptr,
+        static_cast<uint32_t>(row_offset),
+        static_cast<uint32_t>(scores.size(1)),
+        reqs.dtype().bits == 64,
+        static_cast<float>(alpha),
+        static_cast<float>(1.0 - alpha)};
+    launch<TopKMode::DUAL_OUTPUT>(EchoTopKPagedParams{base, state}, scores.size(1), scores.device());
+  }
+#endif
 
   /**
    * \brief GLM k-pool variant of `transform_paged`: top-k over per-pool scores,

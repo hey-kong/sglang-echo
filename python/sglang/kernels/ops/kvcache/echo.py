@@ -621,6 +621,28 @@ class EchoCache:
         )
         return logits
 
+    def topk_v2(
+        self, layer, reqs, offset, logits, lens, pages, out, page_size, plan, raw
+    ):
+        """Hopper C4 dual-output v2 also updates this layer's predictor."""
+        from sglang.kernels.ops.attention.dsv4.topk import _jit_topk_v2_module
+
+        _jit_topk_v2_module(echo=True).topk_transform_paged_echo(
+            logits,
+            lens,
+            pages,
+            out,
+            page_size,
+            plan,
+            raw,
+            reqs,
+            self.c.num_real_reqs,
+            self.ema[layer],
+            self.last_exact[layer] if self.last_exact is not None else None,
+            offset,
+            self.alpha,
+        )
+
     def observe(self, layer, logits, selected, lens, reqs, offset=0):
         if logits.shape[0]:
             k = selected.shape[1]
