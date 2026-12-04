@@ -532,6 +532,7 @@ class HiSparseSpecSwapManager:
 
 class HiSparseCoordinator:
     echo = None
+    c4_writeback = None
 
     def __init__(
         self,
@@ -659,9 +660,7 @@ class HiSparseCoordinator:
                 raise ValueError(
                     "ECHO requires single-step decode, PP=1 and KV transfers enabled"
                 )
-            self.padded_buffer_size = (
-                self.page_size
-            )  # private page for the newest KV only
+            self.padded_buffer_size = self.page_size
 
         self.req_to_device_buffer = torch.zeros(
             (max_num_req_slots, self.padded_buffer_size),
@@ -765,6 +764,10 @@ class HiSparseCoordinator:
                 transfer_stats=echo_transfer_stats,
                 c4_threshold=echo_c4_threshold,
             )
+            if self.echo.first_written is not None:
+                from sglang.srt.managers.echo_c4_writeback import EchoC4Writeback
+
+                self.c4_writeback = EchoC4Writeback(self)
             if self.is_dsv4_hisparse:
                 self.token_to_kv_pool_allocator.echo_decode = True
 
@@ -982,7 +985,7 @@ class HiSparseCoordinator:
     def alloc_device_buffer(self, req: Req) -> None:
         if self.echo is not None:
             # Staging has completed. Return all prefill pages and keep just one
-            # writable page outside the shared cache for the unbacked token.
+            # writable page outside the shared cache for decode.
             row = req.kv.req_pool_idx
             length = (
                 req.extend_end if self.is_dsv4_hisparse else req.kv.kv_allocated_len
@@ -1000,6 +1003,8 @@ class HiSparseCoordinator:
             self.req_to_device_buffer[row] = page
             self.req_device_buffer_size[row] = self.page_size
             self.echo.latest[row] = -1
+            if self.echo.first_written is not None:
+                self.echo.first_written[row] = -1
             self.echo.kth_scores[..., row] = float("inf")
             return
         if self.is_dsv4_hisparse:
@@ -1172,12 +1177,17 @@ class HiSparseCoordinator:
         seq_lens_cpu: torch.Tensor,
         req_pool_indices_cpu: torch.Tensor,
     ) -> None:
+        if self.c4_writeback is not None and not self.c4_writeback.prepare(
+            req_pool_indices_cpu, seq_lens_cpu
+        ):
+            return  # no compressed write or window update in this batch
         if self.echo is not None and self.decode_producer_stream is not None:
-            # The previous graph still reads the old unbacked-token position.
+            # The previous graph may still be reading the private window.
             device_module.current_stream().wait_stream(self.decode_producer_stream)
-        self._eager_backup_previous_token(
-            seq_lens, req_pool_indices, seq_lens_cpu, req_pool_indices_cpu
-        )
+        if self.c4_writeback is None:
+            self._eager_backup_previous_token(
+                seq_lens, req_pool_indices, seq_lens_cpu, req_pool_indices_cpu
+            )
 
         if self.echo is not None:
             if self.is_dsv4_hisparse:
@@ -1496,13 +1506,22 @@ class HiSparseCoordinator:
         if req.hisparse_staging:
             self.abort_staging_request(req)
         else:
-            self.request_finished(req)
+            flush_tail = False
+            if self.c4_writeback is not None:
+                from sglang.srt.mem_cache.common import dsv4_needs_rebootstrap
 
-    def request_finished(self, req: Req):
+                # PD rebootstrap recomputes C4 on P and discards the D mirror.
+                flush_tail = not dsv4_needs_rebootstrap(self.token_to_kv_pool_allocator)
+            self.request_finished(req, flush_tail=flush_tail)
+
+    def request_finished(self, req: Req, *, flush_tail: bool = False):
         # release resources only after the execution of a potential overlapped batch
         if self.decode_producer_stream is not None:
             device_module.current_stream().wait_stream(self.decode_producer_stream)
-        self.wait_for_pending_backup()
+        if self.c4_writeback is not None:
+            self.c4_writeback.release(req.kv.req_pool_idx, flush_tail=flush_tail)
+        else:
+            self.wait_for_pending_backup()
 
         # Use kv_allocated_len (not seqlen): under speculative decoding the
         # allocator can over-allocate beyond the committed seqlen, and those

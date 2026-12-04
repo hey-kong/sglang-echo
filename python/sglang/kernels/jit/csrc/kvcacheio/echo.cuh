@@ -47,11 +47,16 @@ struct Pool {
   int* stage_hosts;
   int stage_width;
   const int64_t* hosts;  // request x logical token -> host id
-  const int* latest;     // unbacked token position per request
+  const int* latest;
+  const int* first_written;  // Hopper C4 private ring, null for a single write slot
   const int* real_rows;
   const char* src;
   char* dst;
   int first_slot, host_stride, bytes;
+
+  __device__ int private_begin(int req, int newest) const {
+    return first_written ? max(first_written[req], newest - 63) : newest;
+  }
 };
 
 inline Pool pool(
@@ -67,6 +72,7 @@ inline Pool pool(
     int stage_width,
     View hosts,
     View latest,
+    tvm::ffi::Optional<View> first_written,
     View real,
     View src,
     View dst,
@@ -85,6 +91,7 @@ inline Pool pool(
       stage_width,
       ptr<int64_t>(hosts),
       ptr<int>(latest),
+      first_written ? ptr<int>(first_written.value()) : nullptr,
       ptr<int>(real),
       static_cast<const char*>(host::runtime::get_device_accessible_ptr(src)),
       ptr<char>(dst),
@@ -182,6 +189,7 @@ void launch_recall(
     int stage_width,
     View hosts,
     View latest,
+    tvm::ffi::Optional<View> first_written,
     View real,
     View src,
     View dst,
@@ -200,6 +208,7 @@ void launch_recall(
       stage_width,
       hosts,
       latest,
+      first_written,
       real,
       src,
       dst,
@@ -286,12 +295,13 @@ __global__ void indexer(
   }
   if (threadIdx.x < PStages) s_ready[threadIdx.x] = 0;
   __syncthreads();
-  int newest = -2;
+  int newest = -2, oldest = -2;
   bool staging_full = false;
   float threshold = 0;
   if constexpr (Fuse) {
     if (warp == 2) {
       newest = p.latest[req];
+      oldest = C4 ? p.private_begin(req, newest) : newest;
       threshold = ema[req];
       if constexpr (C4) {
         if (last_exact != nullptr) threshold = fmaxf(threshold, last_exact[req]);
@@ -371,8 +381,8 @@ __global__ void indexer(
       await_stage(s_ready[ps], 2 * (n / PStages) + 1);
       // Once the staging row is full, drain the ring without
       // looking up host IDs or contending for their slot claims.
-      bool candidate = !staging_full && newest != -2 && lane < T && pos + lane < len && pos + lane != newest &&
-                       scores[ps][lane] > threshold;
+      bool candidate = !staging_full && newest != -2 && lane < T && pos + lane < len &&
+                       (pos + lane < oldest || pos + lane > newest) && scores[ps][lane] > threshold;
       unsigned mask = __ballot_sync(0xffffffff, candidate);
       publish(s_ready[ps], 2 * (n / PStages) + 2);
       if (mask) {
@@ -413,6 +423,7 @@ void launch_indexer(
     int stage_width,
     View hosts,
     View latest,
+    tvm::ffi::Optional<View> first_written,
     View real,
     View src,
     View dst,
@@ -431,6 +442,7 @@ void launch_indexer(
       stage_width,
       hosts,
       latest,
+      first_written,
       real,
       src,
       dst,

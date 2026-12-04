@@ -31,6 +31,7 @@
 ## 实现与测量
 
 - 每层用预分配的空闲槽栈、最近访问步数和 Host ↔ GPU 双向映射管理共享池。精确 Top-k 先保护整个 batch 的命中槽，将不同的缺失 Host ID 压紧写入召回清单。全命中或空槽充足时跳过驻留槽扫描。需要淘汰时，在轮转窗口内按最近访问时间分桶，优先淘汰最久未命中的槽。窗口大小为池大小与 `max(2048, 8 × 所需淘汰数)` 的较小值。窗口内可淘汰项不足时从其余未受保护的槽补齐。请求结束时逐层归还驻留槽。
+- Hopper C4 将每个请求原有的写页用作 64 槽环形缓冲。精确召回直接读取本轮 decode 写入且仍在窗口内的 KV，融合预取跳过这些位置。写满当前 32 槽半页后，backup stream 在该步所有层写完后批量复制各层的 value 和 scale。首个半页只复制实际写入的位置。调度流在即将覆盖某条在途记录或释放该请求的页时等待对应事件。DeepSeek-V4 retract 由 P 端重算前缀，可丢弃未提交的尾部。此机制同时用于 ECHO 的预取开启组和关闭组。
 - 每个执行 Indexer 的层按请求保存第 k 大分数的 EMA。首次拿到完整的 k 个有效分数后初始化。DeepSeek-V4 C4 默认同时保存最近一次有效的精确第 k 大分数，下一步用它与 EMA 的较大值作为阈值。Hopper C4 开启预取并使用默认 SGL Top-k v2 时，由负责最终选择的线程在核内更新 EMA 和最近的精确分数。行长不足 k、填充行或第 k 大分数非有限时跳过更新。其他 Top-k 后端沿用选中后按索引取分的路径。GLM 继续使用 EMA。分数严格大于阈值的缺失项可进入临时 GPU 缓冲，同一行的多个 CTA 通过原子操作领取实际暂存槽，最多占满本行的物理容量。精确 Top-k 完成后，从暂存区或 Host 补齐必要 KV，丢弃未入选的预测。阈值偏低会增加传输，错误候选不会挤出共享池中原有的 KV。
 - Hopper（H20/H100/H200）上，DeepSeek-V4 C4 单步 FP8 decode 默认使用 DeepGEMM。开启预取时，SGLang JIT 使用已安装的 `sgl-deep-gemm==0.2.3.post2` 头文件编译其 SM90 paged MQA 打分核的融合版本。原生调度按 256 个 KV 位置分工，四个计算 warpgroup 各处理一个 64-token 页。每页完成跨 lane 归约后，计算 warp 始终写出精确 logits。四个计算 warp 共用一次提交决定。暂存行有空槽且四级分数队列的下一格已释放时才提交本页。队列忙时直接计算下一页并重试。暂存行满时跳过该请求后续页的交接，切换请求后重新判断。预取 warp 取出分数即释放队列格，之后的 KV 搬运可与后续页打分重叠。KV 暂存槽在本层精确召回和清理后回收。打分端在结束时发布最终提交页数，预取 warp 消费完这些页后退出。随后仍对原生布局的 logits 执行精确 Top-k 和召回。显式选择其他 Hopper 打分后端时沿用所选后端，直接按需召回。
 - GLM 和其他已支持架构上的融合预取沿用 16-token 分块的 FP8 MMA 实现，其归约顺序可能影响接近并列的分数。所有架构在关闭预取时均使用模型原生 paged Indexer，继续使用逐层共享池和精确召回。
@@ -41,9 +42,9 @@
 在仓库根目录运行。CPU 检查用 Triton 解释器执行元数据核。GPU 测试用真实的映射 Host 内存、随机重排的索引页和多请求执行融合打分，检查暂存占用及与关闭预取时的打分一致性，并在 CUDA Graph 重放后按字节比较召回的 KV。C4 的 value 与 scale 分区分别参与比较。Hopper 用例另对 32 头和 64 头直接调用原版 DeepGEMM，逐元素比较有效 logits 和精确 Top-k，并覆盖非整页行长、分块行的暂存容量、未备份位置及 CUDA Graph 填充行。
 
 ```bash
-TRITON_INTERPRET=1 python -m pytest -c /dev/null -q test/manual/kernels/test_echo_cache.py
+TRITON_INTERPRET=1 python -m pytest -c /dev/null -q test/manual/kernels/test_echo_cache.py test/manual/kernels/test_echo_c4_writeback.py
 # 在装有本仓库 SGLang 和所需 CUDA 依赖的 NVIDIA 节点
-python -m pytest -q test/manual/kernels/test_echo_cache.py
+python -m pytest -q test/manual/kernels/test_echo_cache.py test/manual/kernels/test_echo_c4_writeback.py
 ```
 
 运行模型基准时，两种 ECHO 配置使用相同的请求、采样方式和并发，比较输出 token、逐步延迟和吞吐。对应论文图 18，分别记录不同上下文长度、batch size 和命中率下的 Indexer 时间、Guaranteed Recall 时间，以及两者的总时间。选择压缩后仍超过 Top-k 的上下文，并包括请求交错结束和槽位复用的批次。用 Nsight Systems 检查 Decode 图中的 indexer、recall 和 attention 顺序，用设备计数器或 profiler 确认带宽和时间。离线编译和 CPU 元数据测试无法给出端到端性能或精度结论。
