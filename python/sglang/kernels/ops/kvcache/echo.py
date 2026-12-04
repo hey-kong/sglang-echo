@@ -624,20 +624,15 @@ class EchoCache:
         )
         return logits
 
-    def topk_v2(
-        self, layer, reqs, offset, logits, lens, pages, out, page_size, plan, raw
-    ):
-        """Hopper C4 dual-output v2 also updates this layer's predictor."""
+    def topk_v2(self, layer, reqs, offset, logits, lens, raw_indices, plan):
+        """Write raw positions for Hopper C4 recall and update this layer's predictor."""
         from sglang.kernels.ops.attention.dsv4.topk import _jit_topk_v2_module
 
         _jit_topk_v2_module(echo=True).topk_transform_paged_echo(
             logits,
             lens,
-            pages,
-            out,
-            page_size,
+            raw_indices,
             plan,
-            raw,
             reqs,
             self.c.num_real_reqs,
             self.ema[layer],

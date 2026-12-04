@@ -657,18 +657,7 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
         from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 
         selected = torch.empty((2, k), dtype=torch.int32, device=device)
-        cache.topk_v2(
-            0,
-            reqs,
-            0,
-            bypass_logits,
-            lens,
-            pages,
-            torch.empty_like(selected),
-            64,
-            plan_topk_v2(lens),
-            selected,
-        )
+        cache.topk_v2(0, reqs, 0, bypass_logits, lens, selected, plan_topk_v2(lens))
         chosen = native.gather(1, selected.long())
         assert torch.equal(chosen.sort(descending=True).values, native.topk(k).values)
         ids = selected.cpu().long() + torch.arange(2)[:, None] * n
@@ -907,9 +896,14 @@ def test_sm90_topk_observes_exact_boundary(rows, width, keep_last):
         # Mixed register, streaming and cluster work. A nonzero offset and
         # an otherwise valid final row reproduce row-chunk/graph padding.
         lens[1:3] = ints([15001, 18001])
+    # Distinct scores give this row a unique set of raw positions.
+    scores[-1] = torch.randperm(width, device=device, generator=rng) / width
     plan = plan_topk_v2(lens, static_threshold=32768)
-    raw = torch.empty((rows, k), dtype=torch.int32, device=device)
-    mapped, native_raw, native_mapped = (torch.empty_like(raw) for _ in range(3))
+    raw_storage = torch.full(
+        (offset + rows + 1, k), -2, dtype=torch.int32, device=device
+    )
+    raw = raw_storage[offset : offset + rows]
+    native_raw, native_mapped = torch.empty_like(raw), torch.empty_like(raw)
     cache = echo.EchoCache.__new__(echo.EchoCache)
     cache.alpha = 0.3
     cache.ema = torch.full((2, rows + 1), float("inf"), device=device)
@@ -923,7 +917,7 @@ def test_sm90_topk_observes_exact_boundary(rows, width, keep_last):
     reference.last_exact = cache.last_exact.clone() if keep_last else None
 
     def run():
-        cache.topk_v2(1, reqs, offset, scores, lens, pages, mapped, 64, plan, raw)
+        cache.topk_v2(1, reqs, offset, scores, lens, raw, plan)
         # Compare against the actual emitted set, including backend tie choices.
         reference.observe(1, scores, raw, lens, reqs, offset)
 
@@ -938,6 +932,7 @@ def test_sm90_topk_observes_exact_boundary(rows, width, keep_last):
         run()
     for delta in (0.0, -0.125):
         scores.add_(delta)
+        raw.fill_(-2)
         graph.replay()
         assert torch.equal(cache.ema.view(torch.int32), reference.ema.view(torch.int32))
         if keep_last:
@@ -947,12 +942,16 @@ def test_sm90_topk_observes_exact_boundary(rows, width, keep_last):
         topk_transform_paged_v2(
             scores, lens, pages, native_mapped, 64, plan, native_raw
         )
-        for indices, locations in ((raw, mapped), (native_raw, native_mapped)):
-            pos = indices.long().clamp_min(0)
-            expected = torch.where(
-                indices >= 0, pages.gather(1, pos // 64) * 64 + pos % 64, -1
-            )
-            assert torch.equal(locations, expected)
+        valid = torch.arange(k, device=device) < lens[:, None]
+        assert torch.where(valid, (raw >= 0) & (raw < lens[:, None]), raw == -1).all()
+        assert (raw_storage[:offset] == -2).all()
+        assert (raw_storage[offset + rows :] == -2).all()
+        assert torch.equal(raw[-1].sort().values, native_raw[-1].sort().values)
+        pos = native_raw.long().clamp_min(0)
+        expected_mapped = torch.where(
+            valid, pages.gather(1, pos // 64) * 64 + pos % 64, -1
+        )
+        assert torch.equal(native_mapped, expected_mapped)
 
         def selected_values(indices):
             values = scores.gather(1, indices.long().clamp_min(0))
