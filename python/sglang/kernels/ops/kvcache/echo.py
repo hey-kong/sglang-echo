@@ -411,6 +411,18 @@ def _sm90_paged_indexer(heads):
     )
 
 
+def _reserve_echo_pool(allocator, capacity):
+    if allocator.page_size == 1:
+        available = allocator.available_size()
+        if available - capacity < 2:
+            raise ValueError(
+                f"echo_pool_size={capacity} with {available} available physical slots: "
+                "page_size=1 MLA must leave one private write slot and one temporary "
+                "decode slot for the first request."
+            )
+    return allocator.reserve_tail(capacity)
+
+
 class EchoCache:
     def __init__(
         self,
@@ -458,7 +470,7 @@ class EchoCache:
             raise ValueError("echo_transfer_stats requires the DeepSeek-V4 C4 cache")
         if c4_threshold not in ("ema", "max_ema_last"):
             raise ValueError("echo_c4_threshold must be 'ema' or 'max_ema_last'")
-        self.first = allocator.reserve_tail(capacity)
+        self.first = _reserve_echo_pool(allocator, capacity)
         self.capacity, self.alpha = capacity, alpha
         self.prefetch_enabled = prefetch_enabled
         # Both passes are captured once. Only their device-side loop bounds

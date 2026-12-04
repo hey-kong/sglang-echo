@@ -585,7 +585,11 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
     device_layers = [dst, torch.zeros_like(dst)] if c4 else [dst]
     c = SimpleNamespace(
         token_to_kv_pool_allocator=SimpleNamespace(
-            hisparse_attn_allocator=SimpleNamespace(reserve_tail=lambda _: 64)
+            hisparse_attn_allocator=SimpleNamespace(
+                page_size=64 if c4 else 1,
+                available_size=lambda: 63 + capacity,
+                reserve_tail=lambda _: 64,
+            )
         ),
         is_m3_hisparse=False,
         device=device,

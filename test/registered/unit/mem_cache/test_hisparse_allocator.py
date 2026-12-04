@@ -21,6 +21,29 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestHiSparseDecodeRemap(CustomTestCase):
+    def test_fixed_echo_pool_leaves_room_for_first_single_slot_mla_request(self):
+        from sglang.kernels.ops.kvcache.echo import _reserve_echo_pool
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+
+        physical = PagedTokenToKVPoolAllocator(
+            size=10,
+            page_size=1,
+            dtype=torch.float32,
+            device="cpu",
+            kvcache=MagicMock(),
+            need_sort=False,
+        )
+        with self.assertRaisesRegex(
+            ValueError, "one private write slot and one temporary decode slot"
+        ):
+            _reserve_echo_pool(physical, 9)
+        self.assertEqual(physical.available_size(), 10)
+
+        self.assertEqual(_reserve_echo_pool(physical, 8), 3)
+        self.assertEqual(physical.available_size(), 2)
+        self.assertEqual(physical.alloc(1).item(), 1)  # private write
+        self.assertEqual(physical.alloc(1).item(), 2)  # temporary decode
+
     def test_echo_mla_decode_capacity_after_private_pages_are_taken(self):
         for page_size in (64, 1):
             with self.subTest(page_size=page_size):
