@@ -160,6 +160,11 @@ struct TopKProblem {
   }
 };
 
+// Paged callers may specialize the problem to consume the exact boundary
+// value. Ordinary top-k kernels instantiate only the index-writing path.
+template <typename Problem>
+inline constexpr bool tracks_kth = requires(const Problem& p) { p.observe_kth(0.f); };
+
 // ---------------------------------------------------------------------------
 // Shared configuration + tie handling (exact radix select on the threshold bin)
 // ---------------------------------------------------------------------------
@@ -211,7 +216,7 @@ struct TopKConfig {
   /// `topk` here is the number of remaining slots to fill (== global_topk - base).
   SGL_DEVICE static void handle_tie(  //
       const TieValue* tie_buffer,
-      const TopKProblem& problem,
+      const auto& problem,
       const uint32_t base,
       const uint32_t num_ties,
       const uint32_t topk,
@@ -224,12 +229,32 @@ struct TopKConfig {
     const auto warp_id = broadcast(tx / kWarpSize);
     static_assert(kNumWarps == kWarpSize);
 
-    if (num_ties <= topk) {
-      for (uint32_t t = tx; t < num_ties; t += kBlockSize) {
+    const auto emit_ranked = [&](uint32_t rank, const TieValue& target) {
+      if (lane_id == 0 && rank < topk) {
+        problem.emit(base + rank, target.idx);
+        if constexpr (tracks_kth<decltype(problem)>) {
+          if (rank + 1 == topk) problem.observe_kth(target.value);
+        }
+      }
+    };
+    if (num_ties <= topk || (tracks_kth<decltype(problem)> && topk == 0)) {
+      const auto selected_ties = min(num_ties, topk);
+      for (uint32_t t = tx; t < selected_ties; t += kBlockSize) {
         problem.emit(base + t, tie_buffer[t].idx);
       }
       for (uint32_t t = num_ties + tx; t < topk; t += kBlockSize) {
         problem.emit(base + t, base + t);
+      }
+      if constexpr (tracks_kth<decltype(problem)>) {
+        if (num_ties == topk && topk > 0) {
+          // Every tie was selected, in arrival order. All other winners are above this bin.
+          problem.observe_min(num_ties, [&](uint32_t i) { return tie_buffer[i].value; });
+        } else {
+          // The above-bin writes alone filled K (e.g. +inf), or the selector
+          // filled missing ties with positions. Use the actual emitted set.
+          __syncthreads();
+          problem.observe_min(problem.topk, [&](uint32_t i) { return problem.selected_score(problem.out[i]); });
+        }
       }
     } else if (num_ties <= kWarpSize) {
       if (lane_id >= num_ties || warp_id >= num_ties) return;  // some threads are idle
@@ -238,7 +263,7 @@ struct TopKConfig {
       const auto tie = tie_buffer[lane_id];
       const auto target = tie_buffer[warp_id];
       const auto rank = warp_sum_bool(is_greater(tie, target), mask);
-      if (lane_id == 0 && rank < topk) problem.emit(base + rank, target.idx);
+      emit_ranked(rank, target);
     } else if (num_ties <= kWarpSize * 2) {
       // 64 x 64 topk implementation: each thread takes 2 elements
       const auto warp_id_0 = warp_id;
@@ -253,13 +278,13 @@ struct TopKConfig {
         const auto rank_0 = warp_sum_bool(is_greater(tie_0, target_0));
         const auto rank_1 = warp_sum_bool(is_greater(tie_1, target_0));
         const auto rank = rank_0 + rank_1;
-        if (lane_id == 0 && rank < topk) problem.emit(base + rank, target_0.idx);
+        emit_ranked(rank, target_0);
       }
       if (warp_id_1 < num_ties) {
         const auto rank_0 = warp_sum_bool(is_greater(tie_0, target_1));
         const auto rank_1 = warp_sum_bool(is_greater(tie_1, target_1));
         const auto rank = rank_0 + rank_1;
-        if (lane_id == 0 && rank < topk) problem.emit(base + rank, target_1.idx);
+        emit_ranked(rank, target_1);
       }
     } else if (num_ties <= kWarpSize * 4) {
       // 128 x 128 topk implementation: each thread takes 4 elements and does local sort + merge
@@ -284,7 +309,7 @@ struct TopKConfig {
         for (int j = 0; j < 4; ++j) {
           rank += warp_sum_bool(is_greater(tie[j], target[i]));
         }
-        if (lane_id == 0 && rank < topk) problem.emit(base + rank, target[i].idx);
+        emit_ranked(rank, target[i]);
       }
     } else if (num_ties <= kBlockSize) {
       // Common case: one candidate per thread.
@@ -340,7 +365,7 @@ struct TopKConfig {
   template <uint32_t kItems>
   SGL_DEVICE static void radix_tie_select(  //
       const TieValue* tie_buffer,
-      const TopKProblem& problem,
+      const auto& problem,
       const uint32_t base,
       const uint32_t num_ties,
       const uint32_t topk,
@@ -427,7 +452,14 @@ struct TopKConfig {
 
 #pragma unroll
     for (uint32_t i = 0; i < kItems; ++i) {
-      if (write_pos[i] < topk) problem.emit(base + write_pos[i], idx[i]);
+      if (write_pos[i] < topk) {
+        problem.emit(base + write_pos[i], idx[i]);
+        if constexpr (tracks_kth<decltype(problem)>) {
+          // The final equal-key bucket fills the trailing ranks. Its keys
+          // match in all 32 bits, including when the output order is arbitrary.
+          if (write_pos[i] + 1 == topk) problem.observe_kth(tie_buffer[tx + i * kBlockSize].value);
+        }
+      }
     }
   }
 };
@@ -673,7 +705,7 @@ struct TopKRegister : TopKRadixBase<12> {
   using Smem = typename TopKRadixBase<12>::Smem;
 
   template <bool kUsePDL>
-  SGL_DEVICE static void forward(const TopKProblem& problem, void* _smem) {
+  SGL_DEVICE static void forward(const auto& problem, void* _smem) {
     const auto tx = threadIdx.x;
     const auto smem = static_cast<Smem*>(_smem);
 
@@ -784,7 +816,7 @@ struct TopKStreaming : TopKRadixBase<12> {
   static constexpr uint32_t kMaxSeqLen = std::numeric_limits<uint32_t>::max();
 
   template <bool kUsePDL>
-  SGL_DEVICE static void forward(TopKProblem problem, void* _smem) {
+  SGL_DEVICE static void forward(auto problem, void* _smem) {
     const auto tx = threadIdx.x;
     const auto smem = static_cast<Smem*>(_smem);
 
@@ -910,7 +942,7 @@ struct TopKCluster : TopKRadixBase<10> {
   }
 
   template <bool kUsePDL>
-  SGL_DEVICE static void forward(TopKProblem problem, void* _smem) {
+  SGL_DEVICE static void forward(auto problem, void* _smem) {
     const auto tx = threadIdx.x;
     const auto smem = static_cast<Smem*>(_smem);
     const auto cluster = cooperative_groups::this_cluster();
@@ -994,7 +1026,7 @@ struct TopKCluster : TopKRadixBase<10> {
         }
       }
 
-      cluster.sync();  // bar 3
+      if constexpr (!tracks_kth<decltype(problem)>) cluster.sync();  // bar 3
 
       const auto start_write = local_start_gt;
       const auto num_write = local_count_gt;
@@ -1004,6 +1036,9 @@ struct TopKCluster : TopKRadixBase<10> {
           problem.emit(start_write + t, smem->stage_out_idxs[t]);
         }
       }
+      // The observing rank may inspect emitted positions on a degenerate
+      // boundary. Publish those writes before rank 0 resolves the ties.
+      if constexpr (tracks_kth<decltype(problem)>) cluster.sync();  // bar 3
     } else {
       barrier_cluster_arrive_relaxed();  // bar-1 arrive
       barrier_cluster_wait();            // bar-1 wait

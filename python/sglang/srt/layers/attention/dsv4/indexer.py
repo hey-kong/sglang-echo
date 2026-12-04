@@ -952,6 +952,7 @@ class C4IndexerBackendMixin:
             rows: slice,
             logits: torch.Tensor,
             topk_plan: Optional[torch.Tensor] = None,
+            fuse_echo_kth: bool = False,
         ) -> None:
             row_raw_indices = raw_indices[rows] if raw_indices is not None else None
             if self.dsa_topk_backend.is_torch():
@@ -981,7 +982,7 @@ class C4IndexerBackendMixin:
                         if rows == all_rows
                         else plan_topk_v2(c4_seq_lens[rows])
                     )
-                topk_transform_paged_v2(
+                args = (
                     logits,
                     c4_seq_lens[rows],
                     page_table[rows],
@@ -990,6 +991,10 @@ class C4IndexerBackendMixin:
                     topk_plan,
                     row_raw_indices,
                 )
+                if fuse_echo_kth:
+                    echo.topk_v2(echo_layer, echo_reqs[rows], rows.start or 0, *args)
+                else:
+                    topk_transform_paged_v2(*args)
             else:
                 topk_transform_paged(
                     logits,
@@ -1090,6 +1095,11 @@ class C4IndexerBackendMixin:
             sm90_prefetch = echo_prefetch and get_platform().is_sm90
             if sm90_prefetch:
                 echo_prefetch = deepgemm_fp8
+            fuse_echo_kth = (
+                sm90_prefetch
+                and echo_prefetch
+                and self.dsa_topk_backend.should_use_topk_v2()
+            )
             if echo_prefetch:
                 echo_layer = token_to_kv_pool.layer_mapping[
                     c4_indexer.layer_id
@@ -1128,8 +1138,8 @@ class C4IndexerBackendMixin:
                         indexer_metadata.max_compressed_seq_len,
                         False,
                     )
-                run_topk_transform(rows, logits, topk_plan)
-                if echo_prefetch:
+                run_topk_transform(rows, logits, topk_plan, fuse_echo_kth)
+                if echo_prefetch and not fuse_echo_kth:
                     echo.observe(
                         echo_layer,
                         logits,

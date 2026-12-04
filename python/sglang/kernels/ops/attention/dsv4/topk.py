@@ -29,7 +29,7 @@ def _jit_topk_v1_module():
 
 
 @cache_once
-def _jit_topk_v2_module():
+def _jit_topk_v2_module(*, echo: bool = False):
     from sglang.kernels.jit.utils.occupancy import (
         NoSchedulableClustersError,
         get_max_active_clusters,
@@ -57,11 +57,13 @@ def _jit_topk_v2_module():
         ("topk_transform_kpool", f"{kernel}::transform_kpool"),
         ("topk_transform_kpool_ragged", f"{kernel}::transform_kpool_ragged"),
     ]
-    if is_hip_runtime():
+    if echo:
+        wrappers = [("topk_transform_paged_echo", f"{kernel}::transform_paged_echo")]
+    elif is_hip_runtime():
         # transform_packed only exists under USE_ROCM, see topk_v2.cuh
         wrappers.append(("topk_transform_packed", f"{kernel}::transform_packed"))
     return load_jit(
-        make_name("topk_v2"),
+        make_name("topk_v2_echo" if echo else "topk_v2"),
         *args,
         extra_cuda_cflags=extra_cuda_cflags,
         cuda_files=["deepseek_v4/topk_v2.cuh"],

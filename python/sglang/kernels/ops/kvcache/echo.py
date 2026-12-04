@@ -347,7 +347,10 @@ def _observe(
     values = tl.load(logits + row.to(tl.int64) * L + pos, valid, other=float("inf"))
     kth = tl.min(values, 0)
     prior = tl.load(ema + req)
-    update = tl.where(prior == float("inf"), kth, ALPHA * prior + (1.0 - ALPHA) * kth)
+    # Match EchoTopKProblem::observe_kth: round the prior term before the FMA.
+    update = tl.where(
+        prior == float("inf"), kth, tl.fma(1.0 - ALPHA, kth, ALPHA * prior)
+    )
     valid_kth = (
         (req > 0)
         & (row + offset < tl.load(real))
@@ -620,6 +623,28 @@ class EchoCache:
             *self._args(layer),
         )
         return logits
+
+    def topk_v2(
+        self, layer, reqs, offset, logits, lens, pages, out, page_size, plan, raw
+    ):
+        """Hopper C4 dual-output v2 also updates this layer's predictor."""
+        from sglang.kernels.ops.attention.dsv4.topk import _jit_topk_v2_module
+
+        _jit_topk_v2_module(echo=True).topk_transform_paged_echo(
+            logits,
+            lens,
+            pages,
+            out,
+            page_size,
+            plan,
+            raw,
+            reqs,
+            self.c.num_real_reqs,
+            self.ema[layer],
+            self.last_exact[layer] if self.last_exact is not None else None,
+            offset,
+            self.alpha,
+        )
 
     def observe(self, layer, logits, selected, lens, reqs, offset=0):
         if logits.shape[0]:
