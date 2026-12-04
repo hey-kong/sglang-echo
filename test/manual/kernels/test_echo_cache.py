@@ -609,7 +609,13 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
         capacity, c.page_size = 64, 64
         c.req_to_device_buffer = torch.arange(64, 256, device=device).view(3, 64)
     cache = echo.EchoCache(
-        c, capacity, 2, 0.5, transfer_stats=c4, c4_threshold=threshold
+        c,
+        capacity,
+        2,
+        0.5,
+        prefetch_enabled=True,
+        transfer_stats=c4,
+        c4_threshold=threshold,
     )
     assert (cache.last_exact is not None) == (c4 and threshold == "max_ema_last")
     stage_width = 64 if c4 else k

@@ -419,7 +419,7 @@ class EchoCache:
         max_batch,
         alpha,
         *,
-        prefetch_enabled=True,
+        prefetch_enabled=False,
         transfer_stats=False,
         c4_threshold="max_ema_last",
     ):

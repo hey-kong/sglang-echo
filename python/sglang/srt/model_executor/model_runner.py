@@ -1039,8 +1039,8 @@ class ModelRunner:
         hisparse_top_k = getattr(
             self.model_config.hf_text_config, "index_topk", hisparse_cfg.top_k
         )
-        echo_config = hisparse_cfg.sparse_extra_config or {}
-        if echo_config.get("echo_pool_size") is not None:
+        echo_config = hisparse_cfg.sparse_extra_config
+        if echo_config["echo_pool_size"] is not None:
             if (
                 get_exec().overlap.enable_two_batch_overlap
                 or get_parallel().dcp_enabled
@@ -1051,9 +1051,9 @@ class ModelRunner:
                     "ECHO requires the unpooled FP8 indexer and single-batch execution with DCP=1"
                 )
         self.hisparse_coordinator = HiSparseCoordinator(
-            echo_pool_size=echo_config.get("echo_pool_size"),
+            echo_pool_size=echo_config["echo_pool_size"],
             echo_alpha=echo_config.get("echo_alpha", 0.5),
-            echo_prefetch_enabled=echo_config.get("echo_prefetch_enabled", True),
+            echo_prefetch_enabled=echo_config["echo_prefetch_enabled"],
             echo_transfer_stats=echo_config.get("echo_transfer_stats", False),
             echo_c4_threshold=echo_config.get("echo_c4_threshold", "max_ema_last"),
             max_running_requests=self.max_running_requests,

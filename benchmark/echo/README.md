@@ -15,18 +15,20 @@
 --disable-radix-cache \
 --enable-hisparse \
 --max-running-requests 8 \
---hisparse-config '{"host_to_device_ratio":2,"echo_pool_size":32768,"echo_alpha":0.5,"echo_prefetch_enabled":true}'
+--hisparse-config '{"host_to_device_ratio":2}'
 ```
 
 | 实验组 | Decode 配置 |
 | --- | --- |
-| 原生 HiSparse | 移除全部 `echo_*`，按原有工作集设置 `device_buffer_size`。记录 GLM 原生 IndexShare 预取是否启用 |
-| ECHO 共享池，仅按需召回 | 保留 `echo_pool_size`，设置 `"echo_prefetch_enabled": false` |
-| ECHO 共享池和融合预取 | 使用同一池大小，省略开关或设置 `"echo_prefetch_enabled": true` |
+| 原生 HiSparse | 设置 `"echo_pool_size": null`，按原有工作集设置 `device_buffer_size`。记录 GLM 原生 IndexShare 预取是否启用 |
+| ECHO 共享池，仅按需召回 | 省略两个开关（默认自动配池、关闭预取），或用正整数固定共享池容量 |
+| ECHO 共享池和融合预取 | 使用同一池大小，显式设置 `"echo_prefetch_enabled": true` |
+
+省略 `echo_pool_size` 等价于 `"echo_pool_size": "auto"`。纯 Decode worker 在物理池中为每个并发请求保留一页私有写槽，然后将剩余整页划给共享池。需要处理 prefill 的 worker 选择可覆盖最大批次 Top-k 的最小整页容量，为输入 KV 留出空间。启动日志打印自动选定的槽数。显式传入正整数可复现固定容量实验。
 
 `echo_pool_size` 是每层共享的物理 token 槽数。C4 以**压缩后的 token** 计数。取值须按设备页对齐，并覆盖每个 worker 的最大同时解码请求数乘模型的 `index_topk`。设备池还要有空间容纳每个已接纳请求的一页新 KV 写入区，以及该部署的预填充工作区。做等显存比较时，将这些页、逐层元数据、跨层复用的预取暂存区和原生 HiSparse 的工作集一并计入。开启预取时，C4 为每个 batch 行分配一页、各层依次复用。每页含 64 个压缩 KV 槽，显存为并发上限乘以 C4 设备页的实际字节数（含对齐）；64 是本移植的首版容量选择。GLM MLA 每行按模型的 `index_topk` 分配暂存槽。论文图 7 使用 α=0.5，本移植沿用这一平滑系数。
 
-升级配置时，原先的 `echo_prefetch_fraction=0` 应替换为 JSON 布尔值 `"echo_prefetch_enabled": false`。原先启用预取的实验可删除旧键。服务启动时会拒绝含旧键的配置并提示迁移。
+升级配置时，原先的 `echo_prefetch_fraction=0` 应替换为 JSON 布尔值 `"echo_prefetch_enabled": false`。原先启用预取的实验应删除旧键并设置 `"echo_prefetch_enabled": true`。服务启动时会拒绝含旧键的配置并提示迁移。
 
 ## 实现与测量
 
@@ -79,7 +81,7 @@ GPU 按 C4 层用 64 位整数累计实际预取条数 P、清理掉的预取条
 
 用同一版本做 C4 阈值对照时，在两次 D 端启动参数中分别设置 `"echo_c4_threshold": "ema"` 和 `"echo_c4_threshold": "max_ema_last"`（默认）。两组均启用统计，保持暂存容量、共享池容量和请求相同。先比较无效预取占比，再比较按需补回条数和输出 TPS。分数阈值快速回落时，较高的门槛可能削减有用预取。
 
-用同一 P/D 集群、TP=4、prompt、采样参数和计时方式分别跑原生和 ECHO。D 端保留原配置：`top_k=512`、`device_buffer_size=1536`、`host_to_device_ratio=10` 和 `swap_in_block_size=960`。仅 ECHO 组再设置 `echo_pool_size=136448`、`echo_alpha=0.5`，通过 `echo_prefetch_enabled` 做开关对照。两组沿用相同的 Decode 并发上限。每组预热，并为每次运行指定独立的 `bench_serving --output-file`。记录每组的峰值 running 和 retract，以及实际生成的 token 数。
+用同一 P/D 集群、TP=4、prompt、采样参数和计时方式分别跑原生和 ECHO。D 端保留原配置：`top_k=512`、`device_buffer_size=1536`、`host_to_device_ratio=10` 和 `swap_in_block_size=960`。原生组设置 `"echo_pool_size": null`。固定容量 ECHO 组设置 `echo_pool_size=136448`、`echo_alpha=0.5`，通过 `echo_prefetch_enabled` 做开关对照。两组沿用相同的 Decode 并发上限。每组预热，并为每次运行指定独立的 `bench_serving --output-file`。记录每组的峰值 running 和 retract，以及实际生成的 token 数。
 
 ECHO 的 D 端对新请求预分配使用 90% 的逻辑 FULL 池准入水位。设备上已有请求时，接纳队首后须至少剩余 10% 的 FULL 槽（向上按逻辑页取整）。设备空闲时首个请求沿用原容量检查。已准入请求可继续生成并使用这部分余量，原有的 512-token 预留独立计算。
 

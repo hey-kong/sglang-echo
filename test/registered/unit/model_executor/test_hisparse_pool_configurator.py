@@ -13,6 +13,40 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestHiSparsePoolConfigurator(CustomTestCase):
+    def test_echo_defaults_and_overrides(self):
+        from sglang.srt.mem_cache.sparsity import factory
+
+        for raw, pool, prefetch in (
+            (None, "auto", False),
+            ('{"echo_pool_size": "auto", "echo_prefetch_enabled": true}', "auto", True),
+            ('{"echo_pool_size": 136448}', 136448, False),
+            ('{"echo_pool_size": null}', None, False),
+        ):
+            with (
+                self.subTest(raw=raw),
+                patch.object(
+                    factory, "get_memory", return_value=SimpleNamespace(hisparse_config=raw)
+                ),
+            ):
+                extra = factory.parse_hisparse_config().sparse_extra_config
+                self.assertEqual(extra["echo_pool_size"], pool)
+                self.assertIs(extra["echo_prefetch_enabled"], prefetch)
+
+    def test_echo_auto_sizing(self):
+        from sglang.srt.managers.hisparse_coordinator import _auto_echo_pool_size
+
+        self.assertEqual(
+            _auto_echo_pool_size(152832, 256, 512, 64, decode_only=True), 136448
+        )
+        self.assertEqual(
+            _auto_echo_pool_size(152832, 256, 512, 64, decode_only=False), 131072
+        )
+        self.assertEqual(
+            _auto_echo_pool_size(320, 2, 65, 64, decode_only=True), 192
+        )
+        with self.assertRaisesRegex(ValueError, "192 shared slots and 128 private"):
+            _auto_echo_pool_size(256, 2, 65, 64, decode_only=True)
+
     def test_echo_prefetch_config_migration(self):
         from sglang.srt.mem_cache.sparsity import factory
 
