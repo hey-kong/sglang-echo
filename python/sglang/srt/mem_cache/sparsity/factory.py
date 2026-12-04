@@ -125,7 +125,7 @@ def parse_hisparse_config() -> SparseConfig:
     """The hisparse config as resolved, with defaults where none was given."""
     config = _parse_sparse_config()
     extra = config.sparse_extra_config
-    pool = extra.setdefault("echo_pool_size", "auto")
+    pool = extra.setdefault("echo_pool_size", None)
     if pool is not None and pool != "auto" and (type(pool) is not int or pool <= 0):
         raise ValueError('echo_pool_size must be "auto", a positive integer, or null')
     extra.setdefault("echo_prefetch_enabled", False)

@@ -15,16 +15,18 @@
 --disable-radix-cache \
 --enable-hisparse \
 --max-running-requests 8 \
---hisparse-config '{"host_to_device_ratio":2}'
+--hisparse-config '{"host_to_device_ratio":2,"echo_pool_size":"auto"}'
 ```
 
 | 实验组 | Decode 配置 |
 | --- | --- |
-| 原生 HiSparse | 设置 `"echo_pool_size": null`，按原有工作集设置 `device_buffer_size`。记录 GLM 原生 IndexShare 预取是否启用 |
-| ECHO 共享池，仅按需召回 | 省略两个开关（默认自动配池、关闭预取），或用正整数固定共享池容量 |
+| 原生 HiSparse | 省略 `echo_pool_size` 或设为 `null`，沿用原有工作集配置。记录 GLM 原生 IndexShare 预取是否启用 |
+| ECHO 共享池，仅按需召回 | 设置 `"echo_pool_size": "auto"` 或用正整数固定共享池容量。预取默认关闭 |
 | ECHO 共享池和融合预取 | 使用同一池大小，显式设置 `"echo_prefetch_enabled": true` |
 
-省略 `echo_pool_size` 等价于 `"echo_pool_size": "auto"`。纯 Decode worker 在物理池中为每个并发请求保留一页私有写槽，然后将剩余整页划给共享池。需要处理 prefill 的 worker 选择可覆盖最大批次 Top-k 的最小整页容量，为输入 KV 留出空间。启动日志打印自动选定的槽数。显式传入正整数可复现固定容量实验。
+自动配池读取该 worker 划池前的物理槽数 `A` 和生效并发上限 `R`，每个请求预留一页（`P` 槽）用于写 KV。共享池取 `min(R × device_buffer_size, A − R × P − W)` 并向下按页对齐。纯 Decode 的 C4 路径取 `W=0`。例如 `A=152832, P=64, device_buffer_size=1536` 时，`R=256` 得到 136448 槽，`R=8` 得到 12288 槽。
+
+能执行 prefill 的实例（含 P/D 角色切换）在 `W` 中按整页预留一条最长输入的 KV，输入上限取模型配置的上下文长度和 worker 逻辑容量的较小值。C4 每四个输入 token 存一条压缩 KV，GLM MLA 每个 token 存一条。MLA 页长为 1 时，`W` 还包含每个 decode 行所需的一个临时物理槽。启动日志列出各项槽数，若共享池放不下 `R × index_topk` 个位置则报错。显式整数沿用固定容量。
 
 `echo_pool_size` 是每层共享的物理 token 槽数。C4 以**压缩后的 token** 计数。取值须按设备页对齐，并覆盖每个 worker 的最大同时解码请求数乘模型的 `index_topk`。设备池还要有空间容纳每个已接纳请求的一页新 KV 写入区，以及该部署的预填充工作区。做等显存比较时，将这些页、逐层元数据、跨层复用的预取暂存区和原生 HiSparse 的工作集一并计入。开启预取时，C4 为每个 batch 行分配一页、各层依次复用。每页含 64 个压缩 KV 槽，显存为并发上限乘以 C4 设备页的实际字节数（含对齐）；64 是本移植的首版容量选择。GLM MLA 每行按模型的 `index_topk` 分配暂存槽。论文图 7 使用 α=0.5，本移植沿用这一平滑系数。
 
@@ -79,7 +81,7 @@ GPU 按 C4 层用 64 位整数累计实际预取条数 P、清理掉的预取条
 
 预热后若 `/reset` 失败，本轮在发送正式请求前停止。计时结束后若 `/read` 超时、返回 HTTP 错误或响应无法解析，客户端仍将完成请求数、耗时和 TPS 写入同一条 JSONL 记录，并在 `echo_transfer_stats_error` 中记录错误的 `type` 和 `message`。读取统计的等待时间不计入 TPS。
 
-用同一版本做 C4 阈值对照时，在两次 D 端启动参数中分别设置 `"echo_c4_threshold": "ema"` 和 `"echo_c4_threshold": "max_ema_last"`（默认）。两组均启用统计，保持暂存容量、共享池容量和请求相同。先比较无效预取占比，再比较按需补回条数和输出 TPS。分数阈值快速回落时，较高的门槛可能削减有用预取。
+用同一版本做 C4 阈值对照时，在两次 D 端启动参数中分别设置 `"echo_c4_threshold": "ema"` 和 `"echo_c4_threshold": "max_ema_last"`（默认）。两组均设置 `"echo_prefetch_enabled": true` 并启用统计，保持暂存容量、共享池容量和请求相同。先比较无效预取占比，再比较按需补回条数和输出 TPS。分数阈值快速回落时，较高的门槛可能削减有用预取。
 
 用同一 P/D 集群、TP=4、prompt、采样参数和计时方式分别跑原生和 ECHO。D 端保留原配置：`top_k=512`、`device_buffer_size=1536`、`host_to_device_ratio=10` 和 `swap_in_block_size=960`。原生组设置 `"echo_pool_size": null`。固定容量 ECHO 组设置 `echo_pool_size=136448`、`echo_alpha=0.5`，通过 `echo_prefetch_enabled` 做开关对照。两组沿用相同的 Decode 并发上限。每组预热，并为每次运行指定独立的 `bench_serving --output-file`。记录每组的峰值 running 和 retract，以及实际生成的 token 数。
 

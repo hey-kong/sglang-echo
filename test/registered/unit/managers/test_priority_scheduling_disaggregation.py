@@ -591,6 +591,28 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
                 self.assertEqual(preallocated, reqs[:admitted])
                 self.assertEqual(queue.queue, reqs[admitted:])
 
+    def test_echo_single_slot_prealloc_keeps_decode_temporaries(self):
+        # The private partition serves write slots and temporary decode slots.
+        # Pending transfers have already been promised a write slot.
+        for pool_size, free, pending, admitted in (
+            (4, 4, 0, 2),
+            (4, 3, 1, 0),
+            (3, 3, 0, 1),
+            (8, 5, 1, 2),
+        ):
+            with self.subTest(pool_size=pool_size, free=free, pending=pending):
+                reqs = [self._new_decode_req(str(i), i) for i in range(3)]
+                queue = self._new_hisparse_queue(reqs, available=free, pending=pending)
+                queue.scheduler.max_running_requests = 2
+                coordinator = queue.scheduler.hisparse_coordinator
+                coordinator.echo = object()
+                coordinator.padded_buffer_size = 1
+                coordinator.spec_swap.scratch_capacity = 0
+                physical = queue.token_to_kv_pool_allocator.hisparse_attn_allocator
+                physical.size = pool_size
+                queue._echo_full_watermark_blocks = MagicMock(return_value=False)
+                self.assertEqual(queue.pop_preallocated(), (reqs[:admitted], []))
+
     def test_echo_full_watermark_same_poll_and_retry(self):
         reqs = [self._new_decode_req(str(i), i) for i in range(3)]
         for req, length in zip(reqs, (1919, 62465, 1)):

@@ -17,7 +17,14 @@ class TestHiSparsePoolConfigurator(CustomTestCase):
         from sglang.srt.mem_cache.sparsity import factory
 
         for raw, pool, prefetch in (
-            (None, "auto", False),
+            (None, None, False),
+            # Existing GLM-5.2 HiSparse / EAGLE deployment.
+            (
+                '{"top_k":2048,"device_buffer_size":4096,"host_to_device_ratio":5}',
+                None,
+                False,
+            ),
+            ('{"echo_pool_size":"auto"}', "auto", False),
             ('{"echo_pool_size": "auto", "echo_prefetch_enabled": true}', "auto", True),
             ('{"echo_pool_size": 136448}', 136448, False),
             ('{"echo_pool_size": null}', None, False),
@@ -25,7 +32,9 @@ class TestHiSparsePoolConfigurator(CustomTestCase):
             with (
                 self.subTest(raw=raw),
                 patch.object(
-                    factory, "get_memory", return_value=SimpleNamespace(hisparse_config=raw)
+                    factory,
+                    "get_memory",
+                    return_value=SimpleNamespace(hisparse_config=raw),
                 ),
             ):
                 extra = factory.parse_hisparse_config().sparse_extra_config
@@ -33,19 +42,82 @@ class TestHiSparsePoolConfigurator(CustomTestCase):
                 self.assertIs(extra["echo_prefetch_enabled"], prefetch)
 
     def test_echo_auto_sizing(self):
-        from sglang.srt.managers.hisparse_coordinator import _auto_echo_pool_size
+        from sglang.srt.managers.hisparse_coordinator import resolve_auto_echo_pool_size
 
-        self.assertEqual(
-            _auto_echo_pool_size(152832, 256, 512, 64, decode_only=True), 136448
+        allocator = SimpleNamespace(
+            compress_ratio=4,
+            hisparse_attn_allocator=SimpleNamespace(
+                page_size=64, available_size=lambda: 152832
+            ),
         )
-        self.assertEqual(
-            _auto_echo_pool_size(152832, 256, 512, 64, decode_only=False), 131072
+        for batch, buffer_size, prefill, expected in (
+            (256, 1536, 0, 136448),
+            (8, 1536, 0, 12288),
+            (8, 1537, 0, 12288),  # target rounds down
+            (256, 1536, 21504, 131072),  # exactly enough for Top-k
+            (256, 1536, 21507, 131072),  # incomplete C4 group
+        ):
+            with self.subTest(batch=batch, buffer_size=buffer_size, prefill=prefill):
+                self.assertEqual(
+                    resolve_auto_echo_pool_size(
+                        allocator, batch, 512, buffer_size, prefill
+                    ),
+                    expected,
+                )
+        for prefill, slots in ((21508, 5440), (102400, 25600)):
+            with (
+                self.subTest(prefill=prefill),
+                self.assertRaisesRegex(ValueError, f"{slots} prefill slots"),
+            ):
+                resolve_auto_echo_pool_size(allocator, 256, 512, 1536, prefill)
+        with self.assertRaisesRegex(ValueError, "target is 130"):
+            resolve_auto_echo_pool_size(allocator, 2, 65, 65, 0)
+
+        # MLA keeps full token positions. With page_size=1 the temporary
+        # slot used by each decode row also comes from the physical partition.
+        allocator.compress_ratio = 1
+        allocator.hisparse_attn_allocator.page_size = 1
+        allocator.hisparse_attn_allocator.available_size = lambda: 32
+        self.assertEqual(resolve_auto_echo_pool_size(allocator, 4, 2, 8, 5), 19)
+
+    def test_echo_auto_reserves_prefill_on_switchable_decode_worker(self):
+        from sglang.srt.managers import hisparse_coordinator
+        from sglang.srt.mem_cache.sparsity import factory
+        from sglang.srt.model_executor import model_runner
+
+        runner = MagicMock(
+            max_running_requests=256, effective_logical_max_total_num_tokens=200000
         )
-        self.assertEqual(
-            _auto_echo_pool_size(320, 2, 65, 64, decode_only=True), 192
+        runner.model_config.context_len = 102400
+        runner.model_config.hf_text_config = SimpleNamespace(index_topk=512)
+        allocator = runner.token_to_kv_pool_allocator
+        allocator.compress_ratio = 4
+        allocator.hisparse_attn_allocator.page_size = 64
+        allocator.hisparse_attn_allocator.available_size.return_value = 152832
+        memory = SimpleNamespace(
+            hisparse_config='{"echo_pool_size":"auto","top_k":512,"device_buffer_size":1536}'
         )
-        with self.assertRaisesRegex(ValueError, "192 shared slots and 128 private"):
-            _auto_echo_pool_size(256, 2, 65, 64, decode_only=True)
+        role = SimpleNamespace(
+            disaggregation_mode="decode", enable_pd_role_switch=False
+        )
+        with (
+            patch.object(factory, "get_memory", return_value=memory),
+            patch.object(model_runner, "get_disagg", return_value=role),
+            patch.object(model_runner, "get_parallel") as parallel,
+            patch.object(model_runner, "get_exec") as execution,
+            patch.object(model_runner, "get_dp_tp_group"),
+            patch.object(hisparse_coordinator, "resolve_shared_index_layers"),
+            patch.object(hisparse_coordinator, "HiSparseCoordinator") as coordinator,
+        ):
+            parallel.return_value.dcp_enabled = False
+            execution.return_value.overlap.enable_two_batch_overlap = False
+            execution.return_value.kernel.enable_deepseek_v4_fp4_indexer = False
+            model_runner.ModelRunner.maybe_init_hisparse_coordinator(runner)
+            self.assertEqual(coordinator.call_args.kwargs["echo_pool_size"], 136448)
+            role.enable_pd_role_switch = True
+            with self.assertRaisesRegex(ValueError, "25600 prefill slots"):
+                model_runner.ModelRunner.maybe_init_hisparse_coordinator(runner)
+            coordinator.assert_called_once()
 
     def test_echo_prefetch_config_migration(self):
         from sglang.srt.mem_cache.sparsity import factory

@@ -50,7 +50,8 @@ from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool, ReqToTokenPool
 from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
 from sglang.srt.mem_cache.pool_host.mha import HiSparseMHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
-from sglang.srt.runtime_context import get_disagg, get_parallel
+from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.kvcache.hisparse import HiSparseSpecState
@@ -64,20 +65,52 @@ _is_xpu = is_xpu()
 logger = logging.getLogger(__name__)
 
 
-def _auto_echo_pool_size(
-    available: int, max_batch: int, top_k: int, page_size: int, *, decode_only: bool
+def resolve_auto_echo_pool_size(
+    allocator: HiSparseTokenToKVPoolAllocator | DeepSeekV4HiSparseTokenToKVPoolAllocator,
+    max_batch: int,
+    top_k: int,
+    device_buffer_size: int,
+    max_prefill_tokens: int,
 ) -> int:
-    minimum = ((max_batch * top_k + page_size - 1) // page_size) * page_size
+    """Size the shared partition in physical slots, before reserve_tail()."""
+    physical = allocator.hisparse_attn_allocator
+    page_size = physical.page_size
+    available = physical.available_size()
+    minimum = ceil_align(max_batch * top_k, page_size)
     write_slots = max_batch * page_size
-    capacity = (available - write_slots) // page_size * page_size
+    # Single-slot MLA alloc() binds a temporary physical slot per decoding
+    # row until map_last_loc_to_buffer() remaps it to the private write slot.
+    temporary_slots = max_batch if page_size == 1 else 0
+    # C4 alloc_extend() stores only completed groups. A chunked prefill
+    # accumulates these pages until the complete prompt can be staged.
+    prefill_slots = ceil_align(
+        max_prefill_tokens // allocator.compress_ratio, page_size
+    )
+    target = max_batch * device_buffer_size
+    available_for_shared = available - write_slots - temporary_slots - prefill_slots
+    capacity = min(target, available_for_shared) // page_size * page_size
     if capacity < minimum:
         raise ValueError(
-            f"echo_pool_size=auto needs {minimum} shared slots and {write_slots} "
-            f"private write slots, but the physical pool has {available}. "
-            "Reduce --max-running-requests or increase KV cache capacity."
+            f"echo_pool_size=auto needs {minimum} shared slots, {write_slots} private "
+            f"write slots, {temporary_slots} temporary decode slots and {prefill_slots} "
+            f"prefill slots for {max_prefill_tokens} input tokens. The physical pool "
+            f"has {available} slots and the shared-pool target is {target}. "
+            "Check device_buffer_size, --max-running-requests, --context-length "
+            "and KV cache capacity."
         )
-    # Workers that run prefill also need physical pages for incoming prompts.
-    return capacity if decode_only else minimum
+    logger.info(
+        "ECHO auto pool: %d shared slots per layer (available=%d, target=%d, "
+        "private=%d, temporary=%d, prefill=%d, max_running_requests=%d, page_size=%d)",
+        capacity,
+        available,
+        target,
+        write_slots,
+        temporary_slots,
+        prefill_slots,
+        max_batch,
+        page_size,
+    )
+    return capacity
 
 
 class HiSparseAct(NamedTuple):
@@ -565,7 +598,7 @@ class HiSparseCoordinator:
         swap_in_block_size: int = 960,
         shared_index_layers: Optional[List[bool]] = None,
         num_draft_tokens: int = 0,
-        echo_pool_size: int | str | None = "auto",
+        echo_pool_size: int | None = None,
         echo_alpha: float = 0.5,
         echo_prefetch_enabled: bool = False,
         max_running_requests: Optional[int] = None,
@@ -771,34 +804,10 @@ class HiSparseCoordinator:
         if echo_enabled:
             from sglang.kernels.ops.kvcache.echo import EchoCache
 
-            max_batch = max_running_requests or req_to_token_pool.size
-            if echo_pool_size == "auto":
-                allocator = token_to_kv_pool_allocator.hisparse_attn_allocator
-                available = allocator.available_size()
-                disagg = get_disagg()
-                echo_pool_size = _auto_echo_pool_size(
-                    available,
-                    max_batch,
-                    top_k,
-                    self.page_size,
-                    decode_only=(
-                        disagg.disaggregation_mode == "decode"
-                        and not disagg.enable_pd_role_switch
-                    ),
-                )
-                logger.info(
-                    "ECHO auto pool: %d shared slots per layer out of %d physical slots "
-                    "(max_running_requests=%d, page_size=%d, prefetch=%s)",
-                    echo_pool_size,
-                    available,
-                    max_batch,
-                    self.page_size,
-                    echo_prefetch_enabled,
-                )
             self.echo = EchoCache(
                 self,
                 echo_pool_size,
-                max_batch,
+                max_running_requests or req_to_token_pool.size,
                 echo_alpha,
                 prefetch_enabled=echo_prefetch_enabled,
                 transfer_stats=echo_transfer_stats,
@@ -808,8 +817,7 @@ class HiSparseCoordinator:
                 from sglang.srt.managers.echo_c4_writeback import EchoC4Writeback
 
                 self.c4_writeback = EchoC4Writeback(self)
-            if self.is_dsv4_hisparse:
-                self.token_to_kv_pool_allocator.echo_decode = True
+            self.token_to_kv_pool_allocator.echo_decode = True
 
         self._init_shared_index_prefetch(
             shared_index_layers=None if echo_enabled else shared_index_layers,

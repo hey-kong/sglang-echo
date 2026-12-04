@@ -1448,9 +1448,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             per_req_device_tokens = (
                 coordinator.padded_buffer_size + coordinator.spec_swap.scratch_capacity
             )
-            hisparse_avail = (
-                self.token_to_kv_pool_allocator.hisparse_attn_allocator.available_size()
-            )
+            physical = self.token_to_kv_pool_allocator.hisparse_attn_allocator
+            hisparse_avail = physical.available_size()
+            if echo_enabled and coordinator.padded_buffer_size == 1:
+                # Transfers can run ahead of decode. Leave one temporary slot
+                # per running MLA row, even if more private slots could fit.
+                # A small fixed pool can sustain at most half its slots as rows.
+                hisparse_avail -= min(
+                    self.scheduler.max_running_requests, ceil_div(physical.size, 2)
+                )
             hisparse_req_budget = max(
                 0,
                 hisparse_avail // per_req_device_tokens

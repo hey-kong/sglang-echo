@@ -158,7 +158,6 @@ class TestHiSparseUnit(unittest.TestCase):
             device_buffer_size=DEVICE_BUFFER_SIZE,
             device=DEVICE,
             tp_group=cls.tp_group,
-            echo_pool_size=None,
             host_to_device_ratio=HOST_TO_DEVICE_RATIO,
         )
 
