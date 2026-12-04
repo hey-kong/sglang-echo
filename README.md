@@ -1,8 +1,8 @@
 # SGLang-ECHO
 
-基于 SGLang HiSparse 的 ECHO 复现，支持 DeepSeek-V4-Flash-0731。[实现与验证](benchmark/echo/README.md)
+An implementation of ECHO built on SGLang’s HiSparse.
 
-## 安装
+## Installation
 
 ```bash
 uv venv --python 3.12
@@ -10,9 +10,9 @@ source .venv/bin/activate
 uv pip install --prerelease=allow -e ./python sglang-router mooncake-transfer-engine
 ```
 
-## 启动 DeepSeek-V4-Flash-0731
+## Launch DeepSeek-V4-Flash-0731
 
-将 `/path/to/model` 和 `mlx5_*` 换成本机的模型路径和网卡名。
+Replace `/path/to/model` with your local model path and the `mlx5_*` entries with the network device names on your machine.
 
 ### Prefill
 
@@ -29,7 +29,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python -m sglang.launch_server \
 
 ### Decode
 
-在 Decode 终端选择一组配置，再运行下方启动命令。
+In the decode terminal, set `KV_CONFIG` to one of the two configurations below, then run the launch command in the same terminal.
 
 **ECHO**
 
@@ -63,9 +63,9 @@ python -m sglang_router.launch_router --pd-disaggregation \
   --host 0.0.0.0 --port 32073 --request-timeout-secs 21600
 ```
 
-## 32K/8K 吞吐测试
+## 32K/8K Throughput Benchmark
 
-两组使用同一命令。测 HiSparse 时将输出文件名改为 `hisparse-32k8k.jsonl`，比较两份结果的 `output_throughput`（tok/s）。
+Run the command below for both configurations. For the HiSparse run, change the output filename to `hisparse-32k8k.jsonl`. Compare the `output_throughput` values (tok/s) in the two result files.
 
 ```bash
 python -m sglang.benchmark.serving --backend sglang \
