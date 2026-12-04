@@ -120,7 +120,11 @@ __device__ void prefetch_tile(Pool p, int row, int req, int pos, unsigned candid
   int lane = threadIdx.x % 32;
   bool candidate = (candidates >> lane) & 1u;
   int host_id = candidate ? p.hosts[int64_t(req) * p.host_stride + pos + lane] : -1;
-  bool claimed = host_id >= 0 && atomicCAS(p.reverse + host_id, -1, -2) == -1;
+  using DeviceAtomic = cuda::atomic_ref<int, cuda::thread_scope_device>;
+  bool absent = host_id >= 0 && DeviceAtomic(p.reverse[host_id]).load(cuda::memory_order_relaxed) == -1;
+  if (!__any_sync(0xffffffff, absent)) return;
+  // Another CTA may claim the same Host ID between the probe and the CAS.
+  bool claimed = absent && atomicCAS(p.reverse + host_id, -1, -2) == -1;
   unsigned claims = __ballot_sync(0xffffffff, claimed);
   if (!claims) return;
   int start = 0;

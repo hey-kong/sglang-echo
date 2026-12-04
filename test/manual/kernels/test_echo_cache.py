@@ -703,18 +703,28 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
         cache.latest[1] = -1
         c.num_real_reqs.fill_(2)
     if cache.first_written is not None:
-        # Every score clears the threshold. Only the prefill prefix of this
-        # page is eligible, including when its Host slots are already mapped.
+        # Every score clears the threshold. Of the 29 backed prefix entries,
+        # k are resident and the others can be staged only once across passes.
         lens[0] = 64
         cache.first_written[1], cache.latest[1] = 29, 63
+        selected = torch.full((2, k), -1, dtype=torch.int32, device=device)
+        selected[0] = ints(range(k))
+        cache.recall(0, reqs, lens, selected)
+        resident = cache.reverse[0, :k].clone()
         cache.kth_scores.fill_(-1e9)
-        score(slice(0, 1), 64)
-        assert cache.stage_counts[0].item() == 29
-        assert torch.equal(cache.stage_hosts[:29].sort().values, ints(range(29)))
+        for _ in range(2):
+            score(slice(0, 1), 64)
+            used = cache.stage_counts[0].item()
+            assert used == 29 - k
+            assert torch.equal(
+                cache.stage_hosts[:used].sort().values, ints(range(k, 29))
+            )
+            assert torch.equal(cache.reverse[0, :k], resident)
         cache.recall(
             0, reqs, lens, torch.full((2, k), -1, device=device, dtype=torch.int32)
         )
         cache.transfer_counts.zero_()
+        cache.release(1, host_map[1])
         cache.kth_scores.fill_(float("inf"))
         cache.latest[1] = -1
         lens.fill_(n)
