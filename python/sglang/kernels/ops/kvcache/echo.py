@@ -296,6 +296,7 @@ def _discard_prefetch(
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
     counters=None,
+    RESET_ROW: tl.constexpr = False,
 ):
     row = tl.program_id(1)
     start = tl.program_id(0) * BLOCK
@@ -315,6 +316,9 @@ def _discard_prefetch(
             wasted = tl.sum(discard.to(tl.int32), 0)
             if wasted > 0:
                 tl.atomic_add(row_counts + 1, wasted.to(tl.int64), sem="relaxed")
+    if RESET_ROW:
+        tl.static_assert(WIDTH <= BLOCK)
+        tl.store(stage_counts + row, 0)
 
 
 @triton.jit
@@ -697,6 +701,9 @@ class EchoCache:
             self.misses, min(rows * k, self.misses.shape[0]), *self._args(layer)
         )
         if self.prefetch_enabled:
+            reset_row = c.is_dsv4_hisparse and self.stage_width <= 128
+            # Recall covers the whole batch after all score chunks. Include
+            # padded rows with storage, but never index past the staging pool.
             _discard_prefetch[
                 (
                     triton.cdiv(self.stage_width, 128),
@@ -709,8 +716,10 @@ class EchoCache:
                 self.stage_width,
                 128,
                 counters,
+                RESET_ROW=reset_row,
             )
-            self.stage_counts.zero_()
+            if not reset_row:
+                self.stage_counts.zero_()
         _resolve[grid](
             output, self.reverse[layer], self.plan, self.first, output.stride(0), k, 128
         )
