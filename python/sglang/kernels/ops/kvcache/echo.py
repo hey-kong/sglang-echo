@@ -180,6 +180,7 @@ def _lookup(
     O: tl.constexpr,
     K: tl.constexpr,
     BLOCK: tl.constexpr,
+    first_written=None,
 ):
     row = tl.program_id(0)
     req = tl.load(reqs + row)
@@ -193,7 +194,14 @@ def _lookup(
         & (pos >= 0)
         & (pos < tl.load(lens + row))
     )
-    pending = valid & (pos == newest)
+    if first_written is not None:
+        oldest = tl.maximum(tl.load(first_written + req), newest - 63)
+        pending = valid & (pos >= oldest) & (pos <= newest)
+        # Each request owns one physically contiguous C4 page.
+        private_slot = tl.load(writes + req * W) + (pos & 63)
+    else:
+        pending = valid & (pos == newest)
+        private_slot = tl.load(writes + req * W)
     host = tl.load(hosts + req.to(tl.int64) * H + pos, valid & ~pending, other=-1)
     active = host >= 0
     slot = tl.atomic_add(reverse + host, 0, active, sem="relaxed")
@@ -213,7 +221,7 @@ def _lookup(
     # Hits and the private write slot are final. Encode unresolved host IDs so
     # duplicate selections (including in another CTA) resolve after one copy.
     physical = tl.where(hit, first + slot, tl.where(missing, -2 - host, -1))
-    physical = tl.where(pending, tl.load(writes + req * W), physical)
+    physical = tl.where(pending, private_slot, physical)
     tl.store(output + row * O + col, physical, col < K)
 
 
@@ -277,15 +285,21 @@ def _map_c4_write(
     W: tl.constexpr,
     RATIO: tl.constexpr,
     BLOCK: tl.constexpr,
+    first_written=None,
 ):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     req = tl.load(reqs + row, row < n, other=0)
     length = tl.load(lens + row, row < n, other=0)
     loc = tl.load(locs + row, row < n, other=-1)
     active = (row < n) & (req > 0) & (length > 0) & (length % RATIO == 0)
+    pos = length // RATIO - 1
     slot = tl.load(writes + req * W, active, other=0)
+    if first_written is not None:
+        first_write = tl.load(latest + req, active, other=-1) == -1
+        tl.store(first_written + req, pos, active & first_write)
+        slot += pos & 63
     tl.store(mapping + (loc - (RATIO - 1)) // RATIO, slot, active)
-    tl.store(latest + req, length // RATIO - 1, active)
+    tl.store(latest + req, pos, active)
 
 
 @triton.jit
@@ -400,7 +414,8 @@ class EchoCache:
             or torch.device(c.device).type != "cuda"
         ):
             raise ValueError("ECHO requires CUDA DSA MLA or DeepSeek-V4 C4")
-        if torch.cuda.get_device_capability(c.device) < (8, 9):
+        capability = torch.cuda.get_device_capability(c.device)
+        if capability < (8, 9):
             raise ValueError("The ECHO FP8 indexer requires SM89 or newer")
         if not 0 <= alpha <= 1:
             raise ValueError("echo_alpha must be in [0, 1]")
@@ -454,8 +469,13 @@ class EchoCache:
         self.plan = torch.empty(9, **opt)
         self.hist = torch.empty(256, **opt)
         # -2 denotes an unadmitted row (also used by graph/autotune warmup);
-        # -1 means every token is backed. Nonnegative is the write-page token.
+        # -1 is an admitted row with no decode writes yet.
         self.latest = torch.full((slots,), -2, **opt)
+        self.first_written = (
+            torch.full_like(self.latest, -1)
+            if c.is_dsv4_hisparse and capability == (9, 0)
+            else None
+        )
         # The forward stream reuses this workspace across layers. Each C4
         # row owns one physical page; MLA can stage one exact working set.
         self.stage_width = c.page_size if c.is_dsv4_hisparse else c.top_k
@@ -513,6 +533,7 @@ class EchoCache:
             self.stage_width,
             c.req_to_host_pool,
             self.latest,
+            self.first_written,
             c.num_real_reqs,
             c.mem_pool_host.kv_buffer[layer],
             c.mem_pool_device.kv_buffer[layer],
@@ -685,7 +706,10 @@ class EchoCache:
         priority = self.priority[layer]
         free_count = self.free_count[layer]
         _begin_step[(1,)](epoch, self.plan, self.hist)
-        _lookup[grid](
+        lookup_block = (
+            triton.next_power_of_2(k) if self.first_written is not None else 128
+        )
+        _lookup[(rows, triton.cdiv(k, lookup_block))](
             reqs,
             lens,
             top,
@@ -705,7 +729,8 @@ class EchoCache:
             c.req_to_device_buffer.stride(0),
             output.stride(0),
             k,
-            128,
+            lookup_block,
+            self.first_written,
         )
         _histogram[self.eviction_grid](
             priority, epoch, free_count, self.plan, self.hist, self.capacity, 256
@@ -759,6 +784,7 @@ class EchoCache:
                 c.req_to_device_buffer.stride(0),
                 c.compress_ratio,
                 128,
+                self.first_written,
             )
 
     def backup_host_locs(self, rows, cpu_reqs, cpu_lens, gpu_reqs, positions):

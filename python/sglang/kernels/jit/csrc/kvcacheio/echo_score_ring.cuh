@@ -118,12 +118,14 @@ struct ScoreRing {
       if (page.y >= len || req <= 0) continue;
       const int latest = p.latest[req];
       if (latest == -2) continue;
+      const int oldest = p.private_begin(req, latest);
       const int global_row = args.row_offset + page.x;
       const float threshold = args.last_exact ? fmaxf(args.ema[req], args.last_exact[req]) : args.ema[req];
       for (int half = 0; half < 2; ++half) {
         const int base = page.y + half * 32;
         const int token = base + lane;
-        const unsigned mask = __ballot_sync(0xffffffff, token < len && token != latest && (half ? hi : lo) > threshold);
+        const unsigned mask = __ballot_sync(
+            0xffffffff, token < len && (token < oldest || token > latest) && (half ? hi : lo) > threshold);
         // A page already in flight can lose the last ticket to another CTA.
         if (mask) prefetch_tile<true>(p, global_row, req, base, mask, args.stage_counts + global_row);
       }

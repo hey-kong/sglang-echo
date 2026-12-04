@@ -517,7 +517,7 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
     page_bytes = ((64 * 584 + 575) // 576) * 576
     if c4:
         src = torch.empty((2 * n // 64, page_bytes), dtype=torch.uint8, pin_memory=True)
-        dst = torch.zeros((2, page_bytes), dtype=torch.uint8, device=device)
+        dst = torch.zeros((4, page_bytes), dtype=torch.uint8, device=device)
     else:
         src = torch.empty((2 * n, width), dtype=torch.uint8, pin_memory=True)
         dst = torch.zeros((128, width), dtype=torch.uint8, device=device)
@@ -547,6 +547,7 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
     if c4:
         # The test pool reserves a full C4 page, twice the exact working set.
         capacity, c.page_size = 64, 64
+        c.req_to_device_buffer = torch.arange(64, 256, device=device).view(3, 64)
     cache = echo.EchoCache(
         c, capacity, 2, 0.5, transfer_stats=c4, c4_threshold=threshold
     )
@@ -682,6 +683,7 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
         if cache.last_exact is not None:
             cache.last_exact[0, 1] = cache.ema[0, 1]
         cache.latest[1] = best.indices[0]
+        cache.first_written[1] = best.indices[0]
         c.num_real_reqs.fill_(1)
         cache.kth_scores[:, 0, 2] = -1e9
         assert torch.equal(score(), native)
@@ -700,6 +702,22 @@ def test_fused_index_and_graph_recall(c4, threshold, sm90_heads):
         cache.kth_scores.fill_(float("inf"))
         cache.latest[1] = -1
         c.num_real_reqs.fill_(2)
+    if cache.first_written is not None:
+        # Every score clears the threshold. Only the prefill prefix of this
+        # page is eligible, including when its Host slots are already mapped.
+        lens[0] = 64
+        cache.first_written[1], cache.latest[1] = 29, 63
+        cache.kth_scores.fill_(-1e9)
+        score(slice(0, 1), 64)
+        assert cache.stage_counts[0].item() == 29
+        assert torch.equal(cache.stage_hosts[:29].sort().values, ints(range(29)))
+        cache.recall(
+            0, reqs, lens, torch.full((2, k), -1, device=device, dtype=torch.int32)
+        )
+        cache.transfer_counts.zero_()
+        cache.kth_scores.fill_(float("inf"))
+        cache.latest[1] = -1
+        lens.fill_(n)
     if cache.last_exact is not None:
         # Set the exact threshold to each row's maximum. Equality must skip
         # even with a very low EMA, while guaranteed recall still supplies K.
@@ -964,3 +982,71 @@ def test_sm90_topk_observes_exact_boundary(rows, width, keep_last):
             rtol=0,
             equal_nan=True,
         )
+
+
+@pytest.mark.skipif(not (interpreter or on_gpu), reason="requires Triton or CUDA")
+def test_c4_private_window_lookup():
+    # Two active rows and a graph padding row. Pre-admission Host IDs are
+    # resident so the returned slots distinguish the private and shared paths.
+    reqs = ints([1, 2, 0])
+    writes = torch.arange(192, device=device).long().view(3, 64)
+    first, latest = ints([-1, -1, -1]), ints([-2, -1, -1])
+    mapping = torch.zeros(3, dtype=torch.int64, device=device)
+    hosts = torch.arange(256, device=device).repeat(3, 1)
+    reverse = ints(range(256))
+    output = torch.empty((3, 5), dtype=torch.int32, device=device)
+    for pos in range(29, 165):
+        positions = ints([pos, pos + 5, 0])
+        echo._map_c4_write[(1,)](
+            reqs,
+            (positions + 1) * 4,
+            ints([3, 7, 11]),
+            writes,
+            mapping,
+            latest,
+            3,
+            64,
+            4,
+            4,
+            first,
+        )
+        assert mapping.tolist() == [64 + pos % 64, 128 + (pos + 5) % 64, 0]
+        if pos not in (29, 31, 64, 92, 93, 128, 157, 164):
+            continue
+        oldest = torch.maximum(first[reqs.long()], positions - 63)
+        top = torch.stack([oldest - 1, oldest, positions, positions + 1, oldest], 1)
+        plan = ints([0] * 9)
+        echo._lookup[(3, 1)](
+            reqs,
+            positions + 1,
+            top,
+            hosts,
+            reverse,
+            reverse.long(),
+            ints([1]).long(),
+            latest,
+            writes,
+            ints([2]),
+            output,
+            plan,
+            ints([-1] * 30),
+            512,
+            256,
+            5,
+            64,
+            5,
+            5,
+            8,
+            first,
+        )
+        assert first.tolist() == [-1, 29, 34] and latest.tolist() == [-2, pos, pos + 5]
+        for row, req in enumerate((1, 2)):
+            lo = oldest[row].item()
+            assert output[row].tolist() == [
+                512 + lo - 1,
+                req * 64 + lo % 64,
+                req * 64 + positions[row].item() % 64,
+                -1,
+                req * 64 + lo % 64,
+            ]
+        assert (output[2] == -1).all() and plan[0].item() == 0

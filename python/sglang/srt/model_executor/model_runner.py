@@ -1888,6 +1888,12 @@ class ModelRunner:
                     reinit_attn_backend,
                     split_forward_count,
                 )
+        if (
+            self.hisparse_coordinator is not None
+            and self.hisparse_coordinator.c4_writeback is not None
+            and forward_batch.forward_mode.is_decode()
+        ):
+            self.hisparse_coordinator.c4_writeback.after_forward()
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
 
         no_copy_to_cpu = not get_schedule().disable_overlap_schedule
@@ -2016,7 +2022,8 @@ class ModelRunner:
                 and self.hisparse_coordinator is not None
             ):
                 forward_batch.hisparse_coordinator = self.hisparse_coordinator
-                self.hisparse_coordinator.wait_for_pending_backup()
+                if self.hisparse_coordinator.c4_writeback is None:
+                    self.hisparse_coordinator.wait_for_pending_backup()
                 self.hisparse_coordinator.num_real_reqs.fill_(forward_batch.batch_size)
 
             # Replay cuda graph if applicable
