@@ -39,7 +39,7 @@ def _begin_step(epoch, plan, hist):
     # All layers share the plan/histogram on the ordered forward stream.
     i = tl.arange(0, 256)
     tl.store(hist + i, 0)
-    tl.store(plan + i, 0, i < 9)
+    tl.store(plan + i, 0, i < 10)
     tl.store(epoch, tl.load(epoch) + 1)
 
 
@@ -173,6 +173,7 @@ def _lookup(
     output,
     plan,
     misses,
+    CAP: tl.constexpr,
     first: tl.constexpr,
     H: tl.constexpr,
     I: tl.constexpr,
@@ -212,36 +213,54 @@ def _lookup(
     # Include invalid backing IDs in the plan so the copy kernel reports the
     # same invariant violation as the ordinary guaranteed-recall path.
     winner = (missing & (source != -2)) | (valid & ~pending & ~active)
-    count = tl.sum(winner.to(tl.int32), 0)
+    duplicate = missing & (source == -2)
+    # Each count is at most BLOCK. Pack them into one reduction so a block
+    # of hits pays for just one collective, as in the original lookup.
+    radix: tl.constexpr = 2 * BLOCK
+    counts = tl.sum(tl.where(duplicate, radix, winner.to(tl.int32)), 0)
+    out_offset = row * O + col
+    count = counts % radix
     if count > 0:
         base = tl.atomic_add(plan, count, sem="relaxed")
         index = base + tl.cumsum(winner.to(tl.int32), 0) - 1
-        tl.store(misses + 2 * index, host, winner)
-        tl.store(misses + 2 * index + 1, source, winner)
-    # Hits and the private write slot are final. Encode unresolved host IDs so
-    # duplicate selections (including in another CTA) resolve after one copy.
-    physical = tl.where(hit, first + slot, tl.where(missing, -2 - host, -1))
+        record = misses + 3 * index.to(tl.int64)
+        tl.store(record, host, winner)
+        tl.store(record + 1, source, winner)
+        tl.store(record + 2, out_offset, winner)
+    # Duplicate references grow from the other end. Every selected position
+    # contributes at most one record, so the two lists cannot overlap.
+    duplicates = counts // radix
+    if duplicates > 0:
+        base = tl.atomic_add(plan + 9, duplicates, sem="relaxed")
+        index = base + tl.cumsum(duplicate.to(tl.int32), 0) - 1
+        record = misses + 3 * (CAP - 1 - index).to(tl.int64)
+        tl.store(record, host, duplicate)
+        tl.store(record + 2, out_offset, duplicate)
+    physical = tl.where(hit, first + slot, -1)
     physical = tl.where(pending, private_slot, physical)
-    tl.store(output + row * O + col, physical, col < K)
+    tl.store(output + out_offset, physical, (col < K) & ~missing)
 
 
 @triton.jit
-def _resolve(
+def _resolve_duplicates(
     output,
     reverse,
     plan,
+    misses,
+    CAP: tl.constexpr,
     first: tl.constexpr,
-    O: tl.constexpr,
-    K: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    if tl.load(plan) > 0:
-        col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-        out = output + tl.program_id(0) * O + col
-        loc = tl.load(out, col < K, other=-1)
-        unresolved = loc <= -2
-        slot = tl.load(reverse - (loc + 2), unresolved, other=-1)
-        tl.store(out, first + slot, unresolved)
+    count = tl.load(plan + 9)
+    base = tl.program_id(0) * BLOCK
+    while base < count:
+        i = base + tl.arange(0, BLOCK)
+        record = misses + 3 * (CAP - 1 - i).to(tl.int64)
+        host = tl.load(record, i < count, other=0)
+        offset = tl.load(record + 2, i < count, other=0)
+        slot = tl.load(reverse + host, i < count, other=0)
+        tl.store(output + offset, first + slot, i < count)
+        base += tl.num_programs(0) * BLOCK
 
 
 @triton.jit
@@ -463,10 +482,11 @@ class EchoCache:
         self.reverse = torch.full((layers, c.mem_pool_host.size), -1, **opt)
         # A layer finishes on the forward stream before the next uses the workspace.
         self.indices = torch.empty(capacity, **opt)
-        self.misses = torch.empty((max_batch * c.top_k, 2), **opt)
+        # (host ID, copy source, output offset); duplicates only need ID and offset.
+        self.misses = torch.empty((max_batch * c.top_k, 3), **opt)
         # Miss count, cutoff, count below, two bucket cursors, free stack count/base,
-        # victims from the sampled window and a cursor for its complement.
-        self.plan = torch.empty(9, **opt)
+        # victims from the sampled window, complement cursor, duplicate count.
+        self.plan = torch.empty(10, **opt)
         self.hist = torch.empty(256, **opt)
         # -2 denotes an unadmitted row (also used by graph/autotune warmup);
         # -1 is an admitted row with no decode writes yet.
@@ -702,6 +722,8 @@ class EchoCache:
         if not rows:
             return output
         grid = (rows, triton.cdiv(k, 128))
+        record_capacity = self.misses.shape[0]
+        max_records = min(rows * k, record_capacity)
         epoch = self.epoch[layer]
         priority = self.priority[layer]
         free_count = self.free_count[layer]
@@ -720,6 +742,7 @@ class EchoCache:
             output,
             self.plan,
             self.misses,
+            record_capacity,
             self.first,
             c.req_to_host_pool.stride(0),
             top.stride(0),
@@ -739,9 +762,7 @@ class EchoCache:
         _candidates[self.eviction_grid](
             priority, epoch, self.indices, self.plan, self.capacity, 256
         )
-        self.module.recall(
-            self.misses, min(rows * k, self.misses.shape[0]), *self._args(layer)
-        )
+        self.module.recall(self.misses, output, max_records, *self._args(layer))
         if self.prefetch_enabled:
             reset_row = c.is_dsv4_hisparse and self.stage_width <= 128
             # Recall covers the whole batch after all score chunks. Include
@@ -762,8 +783,14 @@ class EchoCache:
             )
             if not reset_row:
                 self.stage_counts.zero_()
-        _resolve[grid](
-            output, self.reverse[layer], self.plan, self.first, output.stride(0), k, 128
+        _resolve_duplicates[(min(32, triton.cdiv(max_records, 128)),)](
+            output,
+            self.reverse[layer],
+            self.plan,
+            self.misses,
+            record_capacity,
+            self.first,
+            128,
         )
         return output
 
