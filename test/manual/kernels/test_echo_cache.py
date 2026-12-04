@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import triton
 
 # The Triton interpreter cases also run on a CPU-only build machine without
 # importing the full SGLang runtime or initializing a CUDA device.
@@ -73,17 +74,24 @@ def test_generic_indexer_forwards_prefetch_mode(enabled):
 @pytest.mark.skipif(
     not (interpreter or on_gpu), reason="requires Triton interpreter or CUDA"
 )
-def test_c4_transfer_counts_from_budget_discard_and_miss_plan():
+@pytest.mark.parametrize("reset_row", [False, True])
+def test_c4_transfer_counts_from_budget_discard_and_miss_plan(reset_row):
     hosts = ints([[0, 1, 2, 3, 4], [-1] * 5, [5, 6, 7, -1, -1]])
-    stage_counts = ints([5, 0, 3])
+    # The last occupied row may have been filled by a later score chunk.
+    used = ints([5, 0, 3])
     counts = torch.zeros((3, 3, 3), dtype=torch.int64, device=device)
     before = ints([41, -4, -5, 42, -7, -13, 43, -15])
 
     def step(layer):
         counters = counts[layer]
         reverse = before.clone()
+        stage_counts = used.clone()
         echo._cutoff[(1,)](ints([6] + [0] * 8), ints([0] * 256), ints([10]), counters)
-        echo._discard_prefetch[(3, 3)](hosts, stage_counts, reverse, 5, 2, counters)
+        block = 128 if reset_row else 2
+        echo._discard_prefetch[(triton.cdiv(5, block), 3)](
+            hosts, stage_counts, reverse, 5, block, counters, RESET_ROW=reset_row
+        )
+        assert stage_counts.tolist() == ([0, 0, 0] if reset_row else used.tolist())
         assert reverse.tolist() == [41, -1, -1, 42, -1, -1, 43, -1]
 
     counts[1, 0] = 2**32
