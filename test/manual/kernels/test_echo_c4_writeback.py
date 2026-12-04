@@ -4,7 +4,7 @@ import importlib.util
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -123,12 +123,16 @@ def test_delayed_c4_graph_recall_and_readmission(monkeypatch):
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
 
-    n, k, steps = 256, 5, 136
+    n, k, steps, retract_step = 256, 5, 168, 100
     page_bytes = (64 * 584 + 575) // 576 * 576
     layers = [
         torch.zeros(4, page_bytes, dtype=torch.uint8, device="cuda") for _ in range(2)
     ]
-    host = DeepSeekV4PagedHostPool("test_c4", layers, page_bytes, 8, 64)
+    # Both rows together own five Host pages just before retraction. This
+    # forces real Host slot reuse even though admission allocates only a prefix.
+    host = DeepSeekV4PagedHostPool("test_c4", layers, page_bytes, 5, 64)
+    for mirror in host.kv_buffer:
+        mirror.zero_()
     transfer = host.backup_tokens_from_device_all_layer
 
     def delayed_transfer(dst, src):
@@ -203,17 +207,15 @@ def test_delayed_c4_graph_recall_and_readmission(monkeypatch):
         req = requests[row]
         req.extend_end = prefix * 4
         locs = host.alloc_paged_token_slots(
-            c.req_to_host_pool, c.req_to_host_pool_allocated_len, row + 1, 0, n
+            c.req_to_host_pool, c.req_to_host_pool_allocated_len, row + 1, 0, prefix
         ).cpu()
+        assert c.req_to_host_pool_allocated_len[row + 1].item() == 64
         for layer, mirror in enumerate(host.kv_buffer):
-            mirror[packed_indices(locs)] = 0
-            mirror[packed_indices(locs[:prefix])] = records[
-                generation, layer, row, :prefix
-            ]
+            mirror[packed_indices(locs)] = records[generation, layer, row, :prefix]
         c.admit_request_direct(req)
         return locs
 
-    first_host = admit(0, 0, 29)
+    admit(0, 0, 29)
     reused_host = admit(1, 0, 61)
     reqs_cpu = torch.tensor([1, 2])
     reqs = reqs_cpu.cuda()
@@ -242,20 +244,24 @@ def test_delayed_c4_graph_recall_and_readmission(monkeypatch):
     with torch.cuda.graph(graph, stream=producer):
         out = forward()
 
+    # Request 1 extends its Host mapping when positions 64..95 and 128..159 seal.
+    host_capacity_at_pos = {94: 64, 95: 128, 158: 128, 159: 192}
     for step in range(steps):
-        if step == 36:
+        if step == retract_step:
             # Rebootstrap discards a partial tail. Reuse both the physical
             # write page and exactly the same Host IDs with different bytes.
             c.retract_req(requests[1])
-            assert torch.equal(admit(1, 1, 5), reused_host)
-        cpu_pos = torch.tensor([29 + step, 61 + step if step < 36 else 5 + step - 36])
+            assert torch.equal(admit(1, 1, 5), reused_host[:5])
+        cpu_pos = torch.tensor(
+            [29 + step, 61 + step if step < retract_step else 5 + step - retract_step]
+        )
         lengths = 4 * (cpu_pos + 1)
         gpu_lengths = lengths.cuda()
         c.map_last_loc_to_buffer(
             gpu_lengths, reqs * n * 4 + gpu_lengths - 1, reqs, lengths, reqs_cpu
         )
         pos.copy_(cpu_pos)
-        generations = torch.tensor([0, int(step >= 36)])
+        generations = torch.tensor([0, int(step >= retract_step)])
         gen.copy_(generations)
         selection = torch.stack(
             [
@@ -277,8 +283,21 @@ def test_delayed_c4_graph_recall_and_readmission(monkeypatch):
             graph.replay()
             actual[step].copy_(out)
             c.c4_writeback.after_forward()
+        first_pos = cpu_pos[0].item()
+        if first_pos in host_capacity_at_pos:
+            assert (
+                c.req_to_host_pool_allocated_len[1].item()
+                == host_capacity_at_pos[first_pos]
+            )
     # A consumer of the mirror needs the open half as well as both sealed halves.
-    c.request_finished(requests[0], flush_tail=True)
+    # Flushing positions 192..196 allocates one last page. The real free()
+    # receives the complete logical-to-Host mapping before the row is cleared.
+    assert c.req_to_host_pool_allocated_len[1].item() == 192
+    with patch.object(host, "free", wraps=host.free) as free:
+        c.request_finished(requests[0], flush_tail=True)
+    free.assert_called_once()
+    first_host = free.call_args.args[0].cpu()
+    assert first_host.numel() == n
     c.request_finished(requests[1])
     schedule.synchronize()
     assert torch.equal(actual.cpu(), expected)

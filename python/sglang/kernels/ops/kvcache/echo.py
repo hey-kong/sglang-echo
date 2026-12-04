@@ -706,10 +706,7 @@ class EchoCache:
         priority = self.priority[layer]
         free_count = self.free_count[layer]
         _begin_step[(1,)](epoch, self.plan, self.hist)
-        lookup_block = (
-            triton.next_power_of_2(k) if self.first_written is not None else 128
-        )
-        _lookup[(rows, triton.cdiv(k, lookup_block))](
+        _lookup[grid](
             reqs,
             lens,
             top,
@@ -729,7 +726,7 @@ class EchoCache:
             c.req_to_device_buffer.stride(0),
             output.stride(0),
             k,
-            lookup_block,
+            128,
             self.first_written,
         )
         _histogram[self.eviction_grid](
