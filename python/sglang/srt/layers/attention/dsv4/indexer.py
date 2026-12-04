@@ -982,19 +982,27 @@ class C4IndexerBackendMixin:
                         if rows == all_rows
                         else plan_topk_v2(c4_seq_lens[rows])
                     )
-                args = (
-                    logits,
-                    c4_seq_lens[rows],
-                    page_table[rows],
-                    c4_sparse_page_indices[rows],
-                    indexer_metadata.compressed_page_size,
-                    topk_plan,
-                    row_raw_indices,
-                )
                 if fuse_echo_kth:
-                    echo.topk_v2(echo_layer, echo_reqs[rows], rows.start or 0, *args)
+                    assert row_raw_indices is not None
+                    echo.topk_v2(
+                        echo_layer,
+                        echo_reqs[rows],
+                        rows.start or 0,
+                        logits,
+                        c4_seq_lens[rows],
+                        row_raw_indices,
+                        topk_plan,
+                    )
                 else:
-                    topk_transform_paged_v2(*args)
+                    topk_transform_paged_v2(
+                        logits,
+                        c4_seq_lens[rows],
+                        page_table[rows],
+                        c4_sparse_page_indices[rows],
+                        indexer_metadata.compressed_page_size,
+                        topk_plan,
+                        row_raw_indices,
+                    )
             else:
                 topk_transform_paged(
                     logits,

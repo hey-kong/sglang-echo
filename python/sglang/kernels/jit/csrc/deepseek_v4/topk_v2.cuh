@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 namespace sglang {
@@ -1410,11 +1411,8 @@ struct TopKKernel {
   static void transform_paged_echo(
       tvm::ffi::TensorView scores,
       tvm::ffi::TensorView seq_lens,
-      tvm::ffi::TensorView page_table,
-      tvm::ffi::TensorView page_indices,
-      uint32_t page_size,
-      tvm::ffi::TensorView metadata,
       tvm::ffi::TensorView raw_indices,
+      tvm::ffi::TensorView metadata,
       tvm::ffi::TensorView reqs,
       tvm::ffi::TensorView real_rows,
       tvm::ffi::TensorView ema,
@@ -1422,7 +1420,9 @@ struct TopKKernel {
       int32_t row_offset,
       double alpha) {
     using namespace host;
-    const auto base = paged_params(scores, seq_lens, page_table, page_indices, page_size, metadata, raw_indices);
+    // Recall maps these raw positions to resident KV slots after selection.
+    const auto base =
+        paged_params(scores, seq_lens, std::nullopt, raw_indices, /*page_size=*/1, metadata, std::nullopt);
     auto device = SymbolicDevice{};
     device.set_value(scores.device());
     auto slots = SymbolicSize{"request slots"};
@@ -1441,7 +1441,7 @@ struct TopKKernel {
         reqs.dtype().bits == 64,
         static_cast<float>(alpha),
         static_cast<float>(1.0 - alpha)};
-    launch<TopKMode::DUAL_OUTPUT>(EchoTopKPagedParams{base, state}, scores.size(1), scores.device());
+    launch<TopKMode::INDICES>(EchoTopKPagedParams{base, state}, scores.size(1), scores.device());
   }
 #endif
 
