@@ -515,11 +515,22 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             remaining = max(0, remaining - len(req.output_ids))
         return min(remaining, CLIP_MAX_NEW_TOKEN)
 
+    def _prealloc_decode_reserve(self, req: Req, allocated_len: int) -> int:
+        reserve = self.num_reserved_decode_tokens
+        if reserve and getattr(req, "pd_rebootstrap_in_progress", False):
+            # The recomputed prefix and unused slots in its last page are
+            # already paid for. Reserve only growth up to the original limit,
+            # including the boundary token replayed on D.
+            max_len = len(req.origin_input_ids) + req.sampling_params.max_new_tokens
+            reserve = min(reserve, max(0, max_len - allocated_len))
+        return reserve
+
     def _required_admission_tokens(
         self, req: Req, allocated_tokens: int, prefix_len: int, retractable_tokens: int
     ) -> int:
+        reserve = self._prealloc_decode_reserve(req, prefix_len + allocated_tokens)
         return max(
-            allocated_tokens + self.num_reserved_decode_tokens,
+            allocated_tokens + reserve,
             self._rebootstrap_prefill_len(req)
             - prefix_len
             + self._admission_output_budget(req)
@@ -631,13 +642,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # Match the allocator, which charges whole pages for both pools.
             full_len = ceil_align(full_len, page_size)
             swa_len = ceil_align(swa_len, page_size)
-        swa_reserved = self.num_reserved_decode_tokens
-        if get_memory().disable_radix_cache:
-            swa_reserved = 0
-        return (
-            full_len + self.num_reserved_decode_tokens,
-            swa_len + swa_reserved,
-        )
+        # The SWA tail starts on a page boundary and shares FULL's end offset.
+        reserve = self._prealloc_decode_reserve(req, full_len)
+        swa_reserved = 0 if get_memory().disable_radix_cache else reserve
+        return full_len + reserve, swa_len + swa_reserved
 
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
