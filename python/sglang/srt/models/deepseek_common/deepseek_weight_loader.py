@@ -112,6 +112,105 @@ def _resolve_layer_weight_block_size(
     return getattr(selected_quant_config, "weight_block_size", None)
 
 
+class _GlmW4A8Shards:
+    """Track checkpoint shards before TP slicing and asynchronous copies.
+
+    The mixed GLM checkpoint uses the same suffix for two unrelated scale
+    formats. Only registered FP8 linears (and the fused FP8 wk input) have
+    aliases. Track gate/up, Q/KV and each expert separately.
+    """
+
+    def __init__(self, params, num_experts):
+        self.remaining = set()
+        self.aliases = {}
+        self.fp8_weights = set()
+        for name in params:
+            if ".mlp.experts." in name:
+                prefix, packed = name.split(".experts.")
+                projection, suffix = packed.split("_", 1)
+                parts = (
+                    ("gate_proj", "up_proj") if projection == "w13" else ("down_proj",)
+                )
+                self.remaining.update(
+                    f"{prefix}.experts.{expert}.{part}.{suffix}"
+                    for expert in range(num_experts)
+                    for part in parts
+                )
+                continue
+            if name.endswith(".indexer.wk_weights_proj.weight"):
+                prefix = name.removesuffix("wk_weights_proj.weight")
+                self.fp8_weights.add(prefix + "wk.weight")
+                self.remaining.update(
+                    (
+                        prefix + "wk.weight",
+                        prefix + "wk.weight_scale",
+                        prefix + "weights_proj.weight",
+                    )
+                )
+                self.aliases[prefix + "wk.weight_scale_inv"] = (
+                    prefix + "wk.weight_scale"
+                )
+                continue
+            prefix, _, leaf = name.rpartition(".")
+            weight = params.get(prefix + ".weight")
+            block_fp8 = weight is not None and weight.dtype == torch.float8_e4m3fn
+            if ".gate_up_proj." in name:
+                parts = [
+                    prefix.removesuffix("gate_up_proj") + proj
+                    for proj in ("gate_proj", "up_proj")
+                ]
+            elif ".fused_qkv_a_proj_with_mqa." in name:
+                parts = [
+                    prefix.removesuffix("fused_qkv_a_proj_with_mqa") + proj
+                    for proj in ("q_a_proj", "kv_a_proj_with_mqa")
+                ]
+            else:
+                parts = [prefix]
+            for part in parts:
+                shard = f"{part}.{leaf}"
+                self.remaining.add(shard)
+                if block_fp8 and leaf == "weight":
+                    self.fp8_weights.add(shard)
+                if block_fp8 and leaf in ("weight_scale", "weight_scale_inv"):
+                    other = (
+                        "weight_scale"
+                        if leaf == "weight_scale_inv"
+                        else "weight_scale_inv"
+                    )
+                    if f"{prefix}.{other}" not in params:
+                        self.aliases[f"{part}.{other}"] = shard
+
+    def consume(self, name, tensor):
+        key = self.aliases.get(name, name)
+        if key not in self.remaining:
+            raise ValueError(
+                f"Unexpected or duplicate GLM W4A8 checkpoint shard: {name}"
+            )
+        self.remaining.remove(key)
+        if key in self.fp8_weights and (
+            tensor.ndim != 2 or tensor.dtype != torch.float8_e4m3fn
+        ):
+            raise ValueError(f"Expected FP8 E4M3 weight for {key}")
+        if (
+            key.endswith(".indexer.weights_proj.weight")
+            and tensor.dtype != torch.bfloat16
+        ):
+            raise ValueError(f"Expected BF16 indexer projection for {key}")
+        if key.endswith(".weight_packed") and (
+            tensor.ndim != 2 or tensor.dtype != torch.int32
+        ):
+            raise ValueError(f"Expected packed INT32 storage for {key}")
+        if key.endswith(".weight_shape") and (
+            tensor.shape != (2,) or tensor.dtype != torch.int32
+        ):
+            raise ValueError(f"Expected INT32 shape descriptor for {key}")
+        if key.endswith((".weight_scale", ".weight_scale_inv")):
+            dtype = torch.bfloat16 if ".experts." in key else torch.float32
+            if tensor.ndim != 2 or tensor.dtype != dtype:
+                raise ValueError(f"Expected {dtype} scales for {key}")
+        return key
+
+
 def _load_fused_indexer_wk(
     name: str,
     loaded_weight: torch.Tensor,
@@ -291,6 +390,14 @@ class DeepseekV2WeightLoaderMixin:
         with concurrent.futures.ThreadPoolExecutor() as executor:
             futures = []
             params_dict = dict(self.named_parameters())
+            glm_shards = None
+            if (
+                not is_nextn
+                and getattr(self.config, "architectures", None)
+                == ["GlmMoeDsaForCausalLM"]
+                and getattr(self.quant_config, "has_w4a8_fp8_linears", False)
+            ):
+                glm_shards = _GlmW4A8Shards(params_dict, self.config.n_routed_experts)
             indexer_present_prefixes = {
                 n.rsplit(".indexer.", 1)[0] for n in params_dict if ".indexer." in n
             }
@@ -344,6 +451,15 @@ class DeepseekV2WeightLoaderMixin:
                                     >= self.config.num_hidden_layers
                                 ):
                                     continue
+
+                if glm_shards is not None:
+                    name = glm_shards.consume(name, loaded_weight)
+                    # The two identical shape descriptors share a single
+                    # placeholder. Only the gate shard needs to populate it.
+                    if ".mlp.experts." in name and name.endswith(
+                        ".up_proj.weight_shape"
+                    ):
+                        continue
 
                 if _load_fused_expert_tensor(name, loaded_weight, params_dict):
                     continue
@@ -546,6 +662,17 @@ class DeepseekV2WeightLoaderMixin:
             # Wait for all tasks to complete and raise any exceptions.
             for future in concurrent.futures.as_completed(futures):
                 future.result()
+
+        if glm_shards is not None:
+            missing = (
+                glm_shards.remaining
+                | (cached_a_proj or {}).keys()
+                | pending_indexer_wk.keys()
+            )
+            if missing:
+                raise ValueError(
+                    f"Missing GLM W4A8 checkpoint shards: {sorted(missing)[:5]}"
+                )
 
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 

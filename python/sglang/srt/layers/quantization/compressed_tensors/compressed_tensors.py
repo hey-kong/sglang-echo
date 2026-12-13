@@ -68,7 +68,6 @@ from sglang.srt.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
 from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
-from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedFusedMoEMethod,
@@ -190,7 +189,11 @@ class CompressedTensorsConfig(QuantizationConfig):
             # If linear_fp8_config is set, use FP8 for linear layers
             # This allows mixed quantization: experts with int4, linear layers with fp8
             if self.linear_fp8_config is not None:
-                return Fp8LinearMethod(self.linear_fp8_config)
+                if should_ignore_layer(
+                    prefix, self.ignore, self.packed_modules_mapping
+                ):
+                    return UnquantizedLinearMethod()
+                return self.linear_fp8_config.get_quant_method(layer, prefix)
             scheme = self.get_linear_scheme(layer=layer, layer_name=prefix)
             if scheme is None:
                 return UnquantizedLinearMethod()
@@ -272,11 +275,25 @@ class CompressedTensorsConfig(QuantizationConfig):
     @property
     def weight_block_size(self) -> Optional[List[int]]:
         """Get the weight block size from the quantization config."""
+        if self.linear_fp8_config is not None:
+            return self.linear_fp8_config.weight_block_size
         if "Linear" in self.target_scheme_map:
             weights_config = self.target_scheme_map["Linear"].get("weights")
             if weights_config and hasattr(weights_config, "block_structure"):
                 return weights_config.block_structure
         return None
+
+    @property
+    def has_w4a8_fp8_linears(self) -> bool:
+        """Detect mixed packed INT4/FP8 checkpoints with block FP8 linears."""
+        if self.linear_fp8_config is None or not self.weight_block_size:
+            return False
+        scheme = self.target_scheme_map.get("Linear", {})
+        activation = scheme.get("input_activations")
+        return (
+            self._is_wint4afp8(scheme.get("weights"), activation, scheme.get("format"))
+            and activation.type == QuantizationType.FLOAT
+        )
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> CompressedTensorsConfig:
@@ -298,6 +315,23 @@ class CompressedTensorsConfig(QuantizationConfig):
             fp8_cfg = config["linear_fp8_config"]
             # Check if it's fp8 format based on quant_method field
             is_fp8 = fp8_cfg.get("quant_method") == "fp8"
+            # A nested FP8 recipe cannot override an incompatible explicit
+            # block format. Older recipes only provide the INT4 group.
+            for group in config.get("config_groups", {}).values():
+                w = group.get("weights") or {}
+                if (
+                    group.get("format") != "float-quantized"
+                    or w.get("strategy") != "block"
+                ):
+                    continue
+                if (
+                    not is_fp8
+                    or fp8_cfg.get("fmt", "e4m3") != "e4m3"
+                    or w.get("type") != "float"
+                    or w.get("num_bits") != 8
+                    or w.get("block_structure") != fp8_cfg.get("weight_block_size")
+                ):
+                    raise ValueError("FP8 block group disagrees with linear_fp8_config")
             linear_fp8_config = Fp8Config(
                 is_checkpoint_fp8_serialized=is_fp8,
                 activation_scheme=fp8_cfg.get("activation_scheme", "dynamic"),
@@ -450,12 +484,18 @@ class CompressedTensorsConfig(QuantizationConfig):
             and is_dynamic
         )
 
-    def _is_wint4afp8(self, weight_quant: BaseModel, input_quant: BaseModel) -> bool:
+    def _is_wint4afp8(
+        self,
+        weight_quant: BaseModel,
+        input_quant: BaseModel,
+        group_format: str | None = None,
+    ) -> bool:
         """Detect W4AFP8: packed INT4 weights + 8-bit dynamic per-token activations."""
         if weight_quant is None or input_quant is None:
             return False
         return (
-            self.quant_format == CompressionFormat.pack_quantized.value
+            (self.quant_format if group_format is None else group_format)
+            == CompressionFormat.pack_quantized.value
             and weight_quant.num_bits == 4
             and weight_quant.type == QuantizationType.INT
             and weight_quant.symmetric
@@ -984,11 +1024,18 @@ class CompressedTensorsConfig(QuantizationConfig):
                 raise NotImplementedError(
                     "The W8A8Int8 Fused MoE scheme is implemented only for NPU for now."
                 )
-        elif self._is_wint4afp8(weight_quant, input_quant):
+        elif self._is_wint4afp8(weight_quant, input_quant, scheme_dict.get("format")):
             # On NPU prefer the dedicated NPU W4A8Int8 path when activations are INT8.
             if _is_npu and self._is_dynamic_token_w4a8(weight_quant, input_quant):
                 logger.info_once("Using NPUCompressedTensorsW4A8Int8DynamicMoE")
                 return NPUCompressedTensorsW4A8Int8DynamicMoE(self)
+            if (
+                self.linear_fp8_config is not None
+                and input_quant.type != QuantizationType.FLOAT
+            ):
+                raise ValueError("Mixed W4A8/FP8 requires FP8 expert activations")
+            if _is_cuda and torch.cuda.get_device_capability() != (9, 0):
+                raise ValueError("CUTLASS W4A8 experts require SM90")
             logger.info_once("Using CompressedTensorsW4AFP8MoE")
             return CompressedTensorsW4AFP8MoE(self, weight_quant, input_quant)
         elif self._is_dynamic_token_w4a8(weight_quant, input_quant):

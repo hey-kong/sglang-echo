@@ -100,9 +100,9 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.mem_cache.common import (
     RetractionBackup,
     discard_kv_cache_backup,
-    dsv4_needs_rebootstrap,
     kv_to_page_indices,
     match_kv_cache,
+    needs_pd_rebootstrap,
     page_align_floor,
     release_kv_cache,
     restore_kv_cache,
@@ -506,14 +506,34 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             or self.token_to_kv_pool_allocator.prealloc_fits_assumes_reclaim()
         )
 
+    @staticmethod
+    def _admission_output_budget(req: Req) -> int:
+        remaining = req.sampling_params.max_new_tokens
+        if getattr(req, "pd_rebootstrap_in_progress", False):
+            # P recomputes all outputs still in output_ids. The boundary token
+            # was popped for replay on D, so it still needs a decode slot.
+            remaining = max(0, remaining - len(req.output_ids))
+        return min(remaining, CLIP_MAX_NEW_TOKEN)
+
+    def _prealloc_decode_reserve(self, req: Req, allocated_len: int) -> int:
+        reserve = self.num_reserved_decode_tokens
+        if reserve and getattr(req, "pd_rebootstrap_in_progress", False):
+            # The recomputed prefix and unused slots in its last page are
+            # already paid for. Reserve only growth up to the original limit,
+            # including the boundary token replayed on D.
+            max_len = len(req.origin_input_ids) + req.sampling_params.max_new_tokens
+            reserve = min(reserve, max(0, max_len - allocated_len))
+        return reserve
+
     def _required_admission_tokens(
         self, req: Req, allocated_tokens: int, prefix_len: int, retractable_tokens: int
     ) -> int:
+        reserve = self._prealloc_decode_reserve(req, prefix_len + allocated_tokens)
         return max(
-            allocated_tokens + self.num_reserved_decode_tokens,
+            allocated_tokens + reserve,
             self._rebootstrap_prefill_len(req)
             - prefix_len
-            + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN)
+            + self._admission_output_budget(req)
             - retractable_tokens,
         )
 
@@ -622,13 +642,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # Match the allocator, which charges whole pages for both pools.
             full_len = ceil_align(full_len, page_size)
             swa_len = ceil_align(swa_len, page_size)
-        swa_reserved = self.num_reserved_decode_tokens
-        if get_memory().disable_radix_cache:
-            swa_reserved = 0
-        return (
-            full_len + self.num_reserved_decode_tokens,
-            swa_len + swa_reserved,
-        )
+        # The SWA tail starts on a page boundary and shares FULL's end offset.
+        reserve = self._prealloc_decode_reserve(req, full_len)
+        swa_reserved = 0 if get_memory().disable_radix_cache else reserve
+        return full_len + reserve, swa_len + swa_reserved
 
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
@@ -849,7 +866,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if not is_retracted and not is_rebootstrap and is_unadmitted_reject(req):
             self.scheduler.retire_unadmitted_request(req)
             return
-        if is_retracted and dsv4_needs_rebootstrap(self.token_to_kv_pool_allocator):
+        if is_retracted and needs_pd_rebootstrap(self.token_to_kv_pool_allocator):
             if req.output_ids:
                 req.pd_rebootstrap_forced_output_id = req.output_ids.pop()
             req.pd_rebootstrap_in_progress = True
@@ -1590,13 +1607,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if uses_swa_tail_prealloc:
                 _, swa_required = self._prealloc_required_tokens(decode_req.req)
                 _, swa_len = self._prealloc_kv_lens(decode_req.req)
-                max_new_tokens = min(
-                    decode_req.req.sampling_params.max_new_tokens,
-                    CLIP_MAX_NEW_TOKEN,
-                )
                 swa_required_for_admission = max(
                     swa_required,
-                    swa_len + max_new_tokens - retractable_swa_tokens,
+                    swa_len
+                    + self._admission_output_budget(decode_req.req)
+                    - retractable_swa_tokens,
                 )
             elif swa_allocatable_tokens is not None:
                 swa_required_for_admission = full_required_for_admission

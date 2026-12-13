@@ -490,6 +490,7 @@ class ModelRunner:
 
         # For hisparse (must be set before initialize() so CUDA graph capture can see it)
         self.hisparse_coordinator = None
+        self.dsa_trace = None
 
         # The native overlap path replaces this during load_model(). Keep the
         # no-pending-work invariant for lightweight backends that override the
@@ -714,6 +715,10 @@ class ModelRunner:
         self.init_token_oracle()
         self.sampler = create_sampler()
         self.load_model()
+        if envs.SGLANG_DSA_TRACE_DIR.get():
+            from sglang.srt.debug_utils.dsa_trace import loaded_model_metadata
+
+            self.dsa_load_metadata = loaded_model_metadata(self.model)
         prepare_moe_topk(model=self.model, model_config=self.model_config)
 
         self.maybe_init_dwdp()
@@ -1016,6 +1021,10 @@ class ModelRunner:
         self.maybe_init_watermark_state()
 
         self.maybe_init_hisparse_coordinator()
+        if envs.SGLANG_DSA_TRACE_DIR.get():
+            from sglang.srt.debug_utils.dsa_trace import DSATrace
+
+            self.dsa_trace = DSATrace(self, envs.SGLANG_DSA_TRACE_DIR.get())
 
         self.init_routed_experts_capturer()
         self.init_indexer_capturer()
@@ -1912,6 +1921,8 @@ class ModelRunner:
         ):
             self.hisparse_coordinator.c4_writeback.after_forward()
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
+        if self.dsa_trace is not None:
+            self.dsa_trace.record(self.forward_pass_id, forward_batch, output)
 
         no_copy_to_cpu = not get_schedule().disable_overlap_schedule
         if (

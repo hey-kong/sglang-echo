@@ -11,7 +11,6 @@ import logging
 from typing import TYPE_CHECKING
 
 import torch
-from compressed_tensors import CompressionFormat
 
 from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
@@ -84,19 +83,18 @@ class CompressedTensorsW4AFP8MoE(CompressedTensorsMoEScheme):
         input_quant,
     ):
         self.quant_config = quant_config
-        config = self.quant_config.target_scheme_map["Linear"].get("weights")
-        self.num_bits = config.num_bits
-        self.packed_factor = 32 // config.num_bits
-        self.group_size = config.group_size
+        self.num_bits = weight_quant.num_bits
+        self.packed_factor = 32 // self.num_bits
+        self.group_size = weight_quant.group_size
         self.weight_quant = weight_quant
         self.input_quant = input_quant
 
-        assert config.symmetric, "Only symmetric quantization is supported"
-        assert (
-            self.quant_config.quant_format == CompressionFormat.pack_quantized.value
-        ), (
-            f"W4AFP8MoE requires pack-quantized format, got {self.quant_config.quant_format}"
-        )
+        if self.num_bits != 4 or not weight_quant.symmetric or self.group_size != 128:
+            raise ValueError("CUTLASS W4A8 requires symmetric INT4 with group_size=128")
+        if weight_quant.strategy != "group" or input_quant.strategy != "token":
+            raise ValueError(
+                "CUTLASS W4A8 requires grouped weights and per-token activations"
+            )
 
     @classmethod
     def get_min_capability(cls) -> int:
