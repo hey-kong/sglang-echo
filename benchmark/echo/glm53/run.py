@@ -190,13 +190,13 @@ def command(args):
         "deepgemm",
         "--kv-cache-dtype",
         "fp8_e4m3",
-        # TpModelWorker reserves one position, then Scheduler.init_req_max_new_tokens
-        # reserves another. Without this allowance the output is two tokens short.
         "--page-size",
         "64",
         "--disable-radix-cache",
+        # A late PD retry sends almost the whole output back to P as input.
+        # The worker requires input length strictly below context length - 6.
         "--context-length",
-        str(n + out + 2),
+        str(n + out + 8),
         "--max-running-requests",
         running,
         "--mem-fraction-static",

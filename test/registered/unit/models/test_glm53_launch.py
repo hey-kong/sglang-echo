@@ -68,7 +68,7 @@ def test_worker(monkeypatch, case):
     ) == (1,) * 6
     assert cfg.dsa_prefill_backend == cfg.dsa_decode_backend == "flashmla_kv"
     assert cfg.kv_cache_dtype == "fp8_e4m3" and cfg.page_size == 64
-    assert cfg.context_length == 4226 and cfg.speculative_algorithm is None
+    assert cfg.context_length == 4232 and cfg.speculative_algorithm is None
     assert cfg.enable_hisparse == (args.mode != "plain")
     if args.role != "single":
         assert (
@@ -231,8 +231,69 @@ def test_trace_records_and_follower_positions():
         check.positions(row, ["full", "shared"], 3, 8)
 
 
-def test_pd_hisparse_retract_recomputes_only_committed_prefix():
+@pytest.mark.parametrize("generated", [124, 125, 127])
+def test_pd_late_rebootstrap_fits_prefill_worker(monkeypatch, generated):
+    from sglang.srt.managers import tp_worker
+    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.utils import validate_input_length
+    from sglang.srt.sampling.sampling_params import SamplingParams
+
+    monkeypatch.setenv("MODEL_PATH", "/glm")
+    _, command = run.command(run.parse(["prefill", "--workload", "4k128"]))
+    context = int(command[command.index("--context-length") + 1])
+    worker = Mock(
+        model_config=SimpleNamespace(context_len=context), dllm_algorithm=None
+    )
+    worker.model_runner.effective_logical_max_total_num_tokens = 65536
+    with patch.object(tp_worker, "get_schedule"):
+        limit = tp_worker.TpModelWorker.get_worker_info(worker)[5]
+
+    # D replays the last sampled token locally, so only the previous ones go to P.
+    req = Mock(
+        origin_input_ids=range(4096),
+        output_ids=list(range(generated)),
+        sampling_params=SamplingParams(temperature=0, max_new_tokens=128),
+    )
+    _enqueue_retracted(req)
+    payload = Req.build_rebootstrap_payload(req)
+    assert req.pd_rebootstrap_forced_output_id == generated - 1
+    assert len(payload["input_ids"]) == 4096 + generated - 1
+    assert req.sampling_params.max_new_tokens == 128
+    assert payload["sampling_params"]["max_new_tokens"] == 1
+    prefill_req = SimpleNamespace(origin_input_ids=payload["input_ids"])
+    assert validate_input_length(prefill_req, limit, allow_auto_truncate=False) is None
+
+
+def _enqueue_retracted(req):
     from sglang.srt.disaggregation import decode
+    from sglang.srt.mem_cache.allocator.hisparse import HiSparseTokenToKVPoolAllocator
+    from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
+
+    pool = Mock(spec=HiSparseDSATokenToKVPool, device="cuda")
+    allocator = HiSparseTokenToKVPoolAllocator.__new__(HiSparseTokenToKVPoolAllocator)
+    allocator._kvcache = pool
+    allocator.page_size = 64
+    queue = decode.DecodePreallocQueue.__new__(decode.DecodePreallocQueue)
+    queue.token_to_kv_pool_allocator = allocator
+    queue.token_to_kv_pool = pool
+    queue.num_reserved_decode_tokens = 512
+    queue.scheduler = Mock(enable_hisparse=True)
+    queue.scheduler.tp_worker.model_runner.max_token_pool_size = 65536
+    queue._create_receiver_and_enqueue = Mock()
+    queue._resolve_prefill_dp_rank = Mock(return_value=0)
+    queue._init_receiver = Mock()
+    with (
+        patch.object(
+            decode, "get_memory", return_value=SimpleNamespace(disable_radix_cache=True)
+        ),
+        patch.object(decode, "_is_fake_transfer", return_value=False),
+    ):
+        queue.add(req, is_retracted=True)
+    queue._create_receiver_and_enqueue.assert_called_once_with(req, is_rebootstrap=True)
+    return queue
+
+
+def test_pd_hisparse_retract_recomputes_only_committed_prefix():
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.common import backup_kv_cache, needs_pd_rebootstrap
     from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
@@ -253,15 +314,7 @@ def test_pd_hisparse_retract_recomputes_only_committed_prefix():
         assert backup_kv_cache(req, None, None, allocator, "cpu_tensor")
         module.return_value.synchronize.assert_called_once_with("cuda")
     req.offload_kv_cache.assert_not_called()
-    queue = decode.DecodePreallocQueue.__new__(decode.DecodePreallocQueue)
-    queue.token_to_kv_pool_allocator = allocator
-    queue._check_if_req_exceed_kv_capacity = Mock(return_value=False)
-    queue._create_receiver_and_enqueue = Mock()
-    queue._resolve_prefill_dp_rank = Mock(return_value=0)
-    queue._init_receiver = Mock()
-    with patch.object(decode, "_is_fake_transfer", return_value=False):
-        queue.add(req, is_retracted=True)
-    queue._create_receiver_and_enqueue.assert_called_once_with(req, is_rebootstrap=True)
+    queue = _enqueue_retracted(req)
     assert req.pd_rebootstrap_forced_output_id == 5
     assert queue._pre_alloc_fill_len(req) == queue._rebootstrap_prefill_len(req) == 4
     assert Req.build_rebootstrap_payload(req)["input_ids"] == [1, 2, 3, 4]

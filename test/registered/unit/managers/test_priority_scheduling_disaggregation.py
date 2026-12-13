@@ -715,6 +715,72 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         self.assertEqual(queue.pop_preallocated(), ([recovering], []))
         self.assertEqual(queue.queue, [fresh])
 
+    def test_hisparse_rebootstrap_fits_empty_logical_pool(self):
+        for echo in (None, object()):
+            with self.subTest(echo=echo is not None):
+                recovering = self._new_decode_req("100k", 0)
+                recovering.is_rebootstrap = True
+                req = recovering.req
+                req.pd_rebootstrap_in_progress = True
+                req.origin_input_ids = range(102400)
+                req.output_ids = range(1536)  # Boundary token already popped.
+                req.sampling_params.max_new_tokens = 2048
+                queue = self._new_hisparse_queue([recovering], available=65536)
+                queue.scheduler.hisparse_coordinator.echo = echo
+                queue.num_reserved_decode_tokens = 512
+                fill = queue._pre_alloc_fill_len(req)
+                allocated = queue._required_alloc_tokens(fill_len=fill, prefix_len=0)
+                self.assertEqual(allocated, 103936)
+                self.assertEqual(
+                    queue._required_admission_tokens(req, allocated, 0, 0), 104448
+                )
+                logical = queue.token_to_kv_pool_allocator.logical_attn_allocator
+                logical.available_size = MagicMock(return_value=104384)
+                self.assertEqual(queue.pop_preallocated(), ([], []))
+                logical.available_size.return_value = 104960
+                self.assertEqual(queue.pop_preallocated(), ([recovering], []))
+                self.assertEqual(req.sampling_params.max_new_tokens, 2048)
+
+    def test_rebootstrap_swa_reserves_only_remaining_output(self):
+        recovering = self._new_decode_req("swa", 0)
+        recovering.is_rebootstrap = True
+        req = recovering.req
+        req.pd_rebootstrap_in_progress = True
+        req.origin_input_ids = range(4096)
+        req.output_ids = range(1536)
+        req.sampling_params.max_new_tokens = 2048
+        queue = self._new_hisparse_queue([recovering], available=65536)
+        queue._uses_swa_tail_prealloc.return_value = True
+        queue._uses_swa_reservation.return_value = True
+        queue.scheduler.sliding_window_size = 256
+        queue.num_reserved_decode_tokens = 512
+        queue.tree_cache.swa_evictable_size.return_value = 0
+        allocator = queue.token_to_kv_pool_allocator
+        allocator.size_swa = 768
+        # A 256-token tail plus 512 future slots, including the replayed token.
+        allocator.swa_available_size.return_value = 704
+        self.assertEqual(queue.pop_preallocated(), ([], []))
+        allocator.swa_available_size.return_value = 768
+        self.assertEqual(queue.pop_preallocated(), ([recovering], []))
+
+    def test_rebootstrap_clips_only_remaining_output_budget(self):
+        req = self._new_decode_req("clipped", 0).req
+        queue = self._new_hisparse_queue([], available=65536)
+        req.origin_input_ids = range(102400)
+        req.output_ids = range(1536)
+        req.sampling_params.max_new_tokens = 2048
+        with patch("sglang.srt.disaggregation.decode.CLIP_MAX_NEW_TOKEN", 1024):
+            for recovering, output_budget in ((False, 1024), (True, 512)):
+                req.pd_rebootstrap_in_progress = recovering
+                fill = queue._rebootstrap_prefill_len(req)
+                needed = queue._required_admission_tokens(
+                    req,
+                    allocated_tokens=fill - 64,
+                    prefix_len=64,
+                    retractable_tokens=32,
+                )
+                self.assertEqual(needed, fill - 64 + output_budget - 32)
+
     def test_echo_full_watermark_prices_prefix_and_unlocks_on_deferral(self):
         req = self._new_decode_req("head", 0)
         req.req.origin_input_ids = range(1153)

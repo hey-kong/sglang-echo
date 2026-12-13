@@ -109,6 +109,6 @@ URL=http://127.0.0.1:32073 python -I "$B/run.py" bench --workload 4k128 \
   --requests 16 --concurrency 4 --output results/pd-echo-4k128.jsonl
 ```
 
-依次测试 `4k128`、`32k512`、`32k8k` 和 `100k2k`，输入/输出分别为 4096/128、32768/512、32768/8192 和 102400/2048。context length 取两者之和再加 2，抵消 TP worker 和 scheduler 各自预留的一个位置。预热 1 请求，正式计时从发出测量请求到全部结束。JSONL 校验逐请求长度、成功数和总量。端到端 output throughput 取实际输出总数除以 duration。
+依次测试 `4k128`、`32k512`、`32k8k` 和 `100k2k`，输入/输出分别为 4096/128、32768/512、32768/8192 和 102400/2048。各组的 context length 统一取输入加输出再加 8，给接近生成结束时的 PD 重算留出空间。预热 1 请求，正式计时从发出测量请求到全部结束。JSONL 校验逐请求长度、成功数和总量。端到端 output throughput 取实际输出总数除以 duration。
 
 稳定 Decode TPS 单独记录 D 的连续 `Decode batch` 日志和 `sglang:gen_throughput`，只选 running 稳定且无预热、扩批或排空的区间，保留区间起止、实际生成量和平均并发。短负载没有稳态就标记缺失。逐档提高 MAX_RUNNING 和并发，记录最后一个无错误、无 retract 的并发值，每次变更都重测各模式。另存每卡加载峰值、常驻参数字节、实际池容量、后端、并行组、图捕获及回放证据和 retract 增量。
