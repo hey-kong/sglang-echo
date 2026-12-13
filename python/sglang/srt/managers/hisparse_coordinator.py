@@ -824,6 +824,23 @@ class HiSparseCoordinator:
             layer_num=layer_num,
             max_num_req_slots=max_num_req_slots,
         )
+        if not self.is_dsv4_hisparse and not self.is_m3_hisparse:
+            logger.info(
+                "HiSparse MLA rank=%d layers=%d top_k=%d page=%d bytes/token=%d "
+                "host_slots=%d device_slots=%d private_width=%d "
+                "shared_slots=%d staging_width=%d indexshare_prefetch=%s",
+                get_parallel().tp_rank,
+                layer_num,
+                self.top_k,
+                self.page_size,
+                self.item_size_bytes,
+                self.mem_pool_host.size,
+                self.mem_pool_device.size,
+                self.padded_buffer_size,
+                self.echo.capacity if echo_enabled else 0,
+                self.echo.stage_width if echo_enabled else 0,
+                self.enable_prefetch,
+            )
 
     def _init_shared_index_prefetch(
         self,
@@ -1556,10 +1573,10 @@ class HiSparseCoordinator:
         else:
             flush_tail = False
             if self.c4_writeback is not None:
-                from sglang.srt.mem_cache.common import dsv4_needs_rebootstrap
+                from sglang.srt.mem_cache.common import needs_pd_rebootstrap
 
                 # PD rebootstrap recomputes C4 on P and discards the D mirror.
-                flush_tail = not dsv4_needs_rebootstrap(self.token_to_kv_pool_allocator)
+                flush_tail = not needs_pd_rebootstrap(self.token_to_kv_pool_allocator)
             self.request_finished(req, flush_tail=flush_tail)
 
     def request_finished(self, req: Req, *, flush_tail: bool = False):

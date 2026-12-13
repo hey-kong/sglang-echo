@@ -1072,6 +1072,94 @@ def test_sm90_topk_observes_exact_boundary(rows, width, keep_last):
         )
 
 
+@pytest.mark.skipif(
+    interpreter or not on_gpu or torch.cuda.get_device_capability() != (9, 0),
+    reason="requires Hopper and pinned Host memory",
+)
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_glm53_indexshare_graph(prefetch):
+    # One full layer, one follower with different KV, and a graph padding row.
+    # The last valid score is the first token in a partial page.
+    k, n, padded, width = 2048, 4097, 4160, 512 + 4 * 4 + 64 * 2
+    capacity = 2 * k
+    hosts = torch.full((2, padded), -1, device=device, dtype=torch.int64)
+    hosts[1, : n - 1] = torch.arange(n - 1, device=device)
+    src = torch.empty((2, padded, 1, width), dtype=torch.uint8, pin_memory=True)
+    src.random_(0, 256)
+    dst = torch.zeros((2, capacity + 128, 1, width), dtype=torch.uint8, device=device)
+    physical = SimpleNamespace(page_size=64, reserve_tail=lambda _: 128)
+    c = SimpleNamespace(
+        token_to_kv_pool_allocator=SimpleNamespace(hisparse_attn_allocator=physical),
+        is_m3_hisparse=False,
+        is_dsv4_hisparse=False,
+        device=device,
+        page_size=64,
+        top_k=k,
+        req_to_host_pool=hosts,
+        num_real_reqs=ints([1]),
+        mem_pool_device=SimpleNamespace(kv_buffer=dst, layer_num=2),
+        mem_pool_host=SimpleNamespace(kv_buffer=src, size=padded),
+        item_size_bytes=width,
+        req_to_device_buffer=ints([[0], [64]]),
+        top_k_device_locs_buffer=ints([[-1] * k] * 2),
+    )
+    cache = echo.EchoCache(c, capacity, 2, 0.5, prefetch_enabled=prefetch)
+    assert cache.first_written is None and cache.stage_width == (k if prefetch else 0)
+    reqs, lens = ints([1, 0]), ints([n, 1])
+    q = torch.ones((2, 32, 128), device=device).to(torch.float8_e4m3fn)
+    weights = torch.ones((2, 32), device=device)
+    keys = torch.ones((padded, 128), device=device).to(q.dtype)
+    scales = torch.arange(padded, device=device, dtype=torch.float32) / 4096
+    packed = torch.cat(
+        (
+            keys.view(torch.uint8).view(-1, 64 * 128),
+            scales.view(torch.uint8).view(-1, 64 * 4),
+        ),
+        dim=1,
+    ).view(-1, 64, 1, 132)
+    pages = torch.arange(padded // 64, device=device, dtype=torch.int32).repeat(2, 1)
+    expected = torch.arange(n - 1, n - 1 - k, -1)
+
+    def step():
+        scores = cache.scores(0, q, packed, weights, lens, pages, reqs, n)
+        positions = scores.topk(k).indices.int()
+        staged = cache.stage_counts.clone()
+        first = cache.recall(0, reqs, lens, positions).clone()
+        copies = cache.plan[0].clone()
+        useful = (cache.misses[: k - 1, 1] <= -3).sum()
+        second = cache.recall(1, reqs, lens, positions).clone()
+        return scores, positions, staged, first, copies, useful, second
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        step()  # JIT with an unadmitted row
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        scores, positions, staged, first, copies, useful, second = step()
+    for iteration in range(2):
+        # Fresh data in reused Host slots must replace both layers' old KV.
+        if iteration:
+            src.bitwise_xor_(255)
+        dst[:, 64].copy_(src[:, n - 1])
+        cache.latest[1] = n - 1
+        cache.ema[0, 1] = 3900
+        graph.replay()
+        assert torch.equal(scores[0].cpu(), torch.arange(n).float())
+        assert torch.equal(positions[0].cpu(), expected)
+        assert staged.tolist() == ([195, 0] if prefetch else [0, 0])
+        assert useful.item() == staged[0].item() and copies.item() == k - 1
+        for layer, locs in enumerate((first, second)):
+            assert locs[0, 0].item() == 64 and (locs[1] == -1).all()
+            assert torch.equal(dst[layer, locs[0].long()].cpu(), src[layer, expected])
+        graph.replay()
+        assert not staged.any() and copies.item() == 0 and not cache.stage_counts.any()
+        cache.release(1, hosts[1, : n - 1])
+        assert (cache.reverse == -1).all() and (cache.free_count == capacity).all()
+        assert torch.isinf(cache.ema[:, 1]).all() and cache.latest[1].item() == -2
+
+
 @pytest.mark.skipif(not (interpreter or on_gpu), reason="requires Triton or CUDA")
 def test_c4_private_window_lookup():
     # Two active rows and a graph padding row. Pre-admission Host IDs are

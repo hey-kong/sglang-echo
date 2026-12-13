@@ -462,6 +462,16 @@ class EchoCache:
             )
         if c.item_size_bytes % 4:
             raise ValueError("ECHO requires word-aligned MLA cache records")
+        if not c.is_dsv4_hisparse:
+            for buffers in (c.mem_pool_host.kv_buffer, c.mem_pool_device.kv_buffer):
+                row = buffers[0]
+                if (
+                    not row.is_contiguous()
+                    or row.stride(0) * row.element_size() != c.item_size_bytes
+                ):
+                    raise ValueError(
+                        "ECHO needs matching contiguous Host and device MLA token strides"
+                    )
         if c.is_dsv4_hisparse and (c.page_size != 64 or c.item_size_bytes != 584):
             raise ValueError(
                 "ECHO C4 requires the V4 64-slot page with 576 value and 8 scale bytes per token"

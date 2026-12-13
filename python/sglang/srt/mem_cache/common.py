@@ -318,14 +318,16 @@ def _evict_until_allocatable(
             return total
 
 
-def dsv4_needs_rebootstrap(
+def needs_pd_rebootstrap(
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
 ) -> bool:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+    from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
 
     pool = token_to_kv_pool_allocator.get_kvcache()
-    # No DeepSeek-V4 pool keeps a host copy of a request's KV; the prefill recomputes it.
-    return isinstance(pool, DeepSeekV4TokenToKVPool)
+    # Both pools lack a restorable CPU snapshot. HiSparse has already returned
+    # its Host MLA slots in retract_req(), and its index keys live on device.
+    return isinstance(pool, (DeepSeekV4TokenToKVPool, HiSparseDSATokenToKVPool))
 
 
 def backup_kv_cache(
@@ -339,7 +341,7 @@ def backup_kv_cache(
     the caller aborts it."""
     if backend == "none":
         return False
-    if dsv4_needs_rebootstrap(token_to_kv_pool_allocator):
+    if needs_pd_rebootstrap(token_to_kv_pool_allocator):
         if req.multimodal_inputs is not None:
             # The recompute payload carries token ids only; images would be lost.
             return False
