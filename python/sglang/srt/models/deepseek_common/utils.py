@@ -152,7 +152,7 @@ def is_wint4afp8_or_wint4a16_config(
     weight_quant = linear_scheme.get("weights")
     input_quant = linear_scheme.get("input_activations")
     return quant_config._is_wint4afp8(
-        weight_quant, input_quant
+        weight_quant, input_quant, linear_scheme.get("format")
     ) or quant_config._is_wint4abf16(weight_quant, input_quant)
 
 
